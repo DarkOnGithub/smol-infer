@@ -24,6 +24,10 @@ class CacheSpec:
     retention: CacheRetention
     metadata: dict[str, object] = field(default_factory=dict)
 
+    @property
+    def grouping_key(self) -> tuple:
+        return (self.retention, frozenset(self.metadata.items()))
+
 
 class AttentionMixin(ABC):
     @abstractmethod
