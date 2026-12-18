@@ -58,6 +58,30 @@ class CacheMetadata:
         return (self.previous_seq_len,) * len(self.group_metadata)
 
 
+@dataclass(frozen=True, slots=True)
+class LayerCacheContext:
+    """Model-facing bindings for one attention layer's cache storage."""
+
+    group_index: int
+    tensors: Mapping[str, torch.Tensor]
+
+
+@dataclass(frozen=True, slots=True)
+class CacheContext:
+    """Read-only cache inputs for one model forward.
+
+    Reservations are ordered like requests in the model input. Layer bindings
+    expose the allocated tensors and group index without exposing the manager
+    or its allocation and request-lifecycle operations.
+    """
+
+    metadata: tuple[CacheMetadata, ...]
+    layer_caches: Mapping[int, LayerCacheContext]
+
+    def get_layer_cache(self, layer: AttentionMixin) -> LayerCacheContext:
+        return self.layer_caches[id(layer)]
+
+
 class RequestCache:
     """Persistent block ownership and cached sequence length for one request.
 
@@ -242,6 +266,42 @@ class CacheManager:
 
     def get_group_index(self, layer: AttentionMixin) -> int:
         return self._layer_groups[id(layer)]
+
+    def create_cache_context(self, metadata: Sequence[CacheMetadata]) -> CacheContext:
+        """Bind reservations to model-facing per-layer cache tensors.
+
+        The scheduler calls this after reserving request capacity, then passes
+        the returned view through ``ForwardContext``. The model never needs the
+        manager itself.
+        """
+        reservations = tuple(metadata)
+        for reservation in reservations:
+            if not isinstance(reservation, CacheMetadata):
+                raise TypeError("metadata entries must be CacheMetadata instances")
+            if len(reservation.group_metadata) != self.group_count:
+                raise ValueError("metadata cache group count does not match manager")
+            for retention, group_metadata in zip(
+                self._group_retentions, reservation.group_metadata
+            ):
+                if retention == CacheRetention.FULL and not isinstance(
+                    group_metadata, FullCacheGroupMetadata
+                ):
+                    raise ValueError("full cache group metadata has the wrong type")
+                if retention == CacheRetention.RECURRENT and not isinstance(
+                    group_metadata, RecurrentCacheGroupMetadata
+                ):
+                    raise ValueError(
+                        "recurrent cache group metadata has the wrong type"
+                    )
+
+        layer_caches = {
+            layer_id: LayerCacheContext(
+                group_index=self._layer_groups[layer_id],
+                tensors=tensors,
+            )
+            for layer_id, tensors in self._cache_tensors.items()
+        }
+        return CacheContext(reservations, MappingProxyType(layer_caches))
 
     def get_group_layers(self, group_index: int) -> tuple[AttentionMixin, ...]:
         if type(group_index) is not int or not 0 <= group_index < self.group_count:
