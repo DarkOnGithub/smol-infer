@@ -8,7 +8,7 @@ Prefer direct implementations over speculative abstractions, fallback paths, and
 
 ## Codebase knowledge
 
-Read and use the `codebase-knowledge` skill when investigating architecture, documenting a subsystem, or changing behavior that affects existing architectural notes. Start with the knowledge index if one exists, read only the relevant notes, and verify current behavior against the source. When mapping a subsystem or syncing affected notes, capture durable contracts, invariants, and design decisions rather than duplicating the implementation. Follow the skill's `docs/index.md` convention if there is no existing documentation structure.
+Read and use the `codebase-knowledge` skill for engine architecture, including request/cache lifecycle and engine-facing backend and kernel interfaces. Start with the [engine map](docs/index.md), read only the relevant notes, and verify current behavior against the source. Do not map model internals or maintain per-model architecture notes; mention models only where they define or consume an engine contract. Capture durable contracts, invariants, and design decisions rather than duplicating the implementation.
 
 ## Comments and docstrings
 
