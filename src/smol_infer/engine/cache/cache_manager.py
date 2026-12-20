@@ -252,6 +252,8 @@ class CacheManager:
             self._group_layers[group_index].append(layer)
             self._cache_tensors[layer_id] = MappingProxyType(tensors)
 
+        self._group_capacities = (config.num_blocks,) * len(self._allocators)
+
     @property
     def group_count(self) -> int:
         return len(self._allocators)
@@ -259,6 +261,36 @@ class CacheManager:
     @property
     def group_keys(self) -> tuple[tuple, ...]:
         return tuple(self._group_keys)
+
+    @property
+    def group_capacities(self) -> tuple[int, ...]:
+        """Return each cache group's fixed physical block capacity."""
+        return self._group_capacities
+
+    @property
+    def group_usage(self) -> tuple[int, ...]:
+        """Return the number of allocated physical blocks in each group."""
+        return tuple(
+            capacity - allocator.num_available_blocks
+            for capacity, allocator in zip(self._group_capacities, self._allocators)
+        )
+
+    def capacity_bound(self, max_seq_len: int) -> tuple[int, ...]:
+        """Return conservative per-group blocks needed through ``max_seq_len``."""
+        if type(max_seq_len) is not int or max_seq_len < 0:
+            raise ValueError("max_seq_len must be a nonnegative integer")
+        return tuple(
+            self._required_block_count(retention, max_seq_len)
+            for retention in self._group_retentions
+        )
+
+    def _required_block_count(
+        self, retention: CacheRetention, total_seq_len: int
+    ) -> int:
+        if retention == CacheRetention.FULL:
+            block_size = self.config.block_size
+            return (total_seq_len + block_size - 1) // block_size
+        return int(total_seq_len > 0)
 
     def get_cache_tensors(self, layer: AttentionMixin) -> Mapping[str, torch.Tensor]:
         """Return the layer's preallocated tensors by their declared names."""
@@ -335,13 +367,11 @@ class CacheManager:
         previous_seq_len = request_cache.cached_seq_len
         total_seq_len = previous_seq_len + num_new_tokens
         block_size = self.config.block_size
-        required_blocks = (total_seq_len + block_size - 1) // block_size
         previous_tables = request_cache.block_tables
         additional_counts = tuple(
-            (
-                max(0, required_blocks - len(table))
-                if retention == CacheRetention.FULL
-                else int(num_new_tokens > 0 and not table)
+            max(
+                0,
+                self._required_block_count(retention, total_seq_len) - len(table),
             )
             for retention, table in zip(self._group_retentions, previous_tables)
         )
