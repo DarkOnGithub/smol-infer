@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
+from time import perf_counter
+
+from torch import Tensor
+
+from smol_infer.config.scheduler_config import SchedulerConfig
+from smol_infer.engine.cache.cache_manager import CacheManager
+from smol_infer.engine.generation.records import (
+    ForwardRecord,
+    ForwardTelemetry,
+    TokenOutput,
+)
+from smol_infer.engine.generation.runner import ModelRunner, SubmittedForward
+from smol_infer.engine.generation.sampler import GreedySampler
+from smol_infer.engine.generation.scheduler import (
+    BatchPlan,
+    RequestState,
+    RequestStatus,
+    Scheduler,
+)
+from smol_infer.model.base_model import BaseModel
+
+
+class GenerationEngine:
+    """Schedule text generation with one model forward in flight."""
+
+    def __init__(
+        self,
+        model: BaseModel,
+        cache_manager: CacheManager,
+        config: SchedulerConfig,
+        *,
+        sampler: GreedySampler | Callable[[Tensor], Tensor] | None = None,
+        record_metrics: bool = False,
+    ) -> None:
+        self.model = model
+        self.cache_manager = cache_manager
+        self.config = config
+        self.scheduler = Scheduler(cache_manager, config)
+        sample_fn = sampler.sample if isinstance(sampler, GreedySampler) else sampler
+        self.runner = ModelRunner(
+            model,
+            cache_manager,
+            sampler=sample_fn,
+            record_execution_timing=record_metrics,
+        )
+        self.record_metrics = record_metrics
+        self.forward_records: list[ForwardRecord] = []
+        self._inflight: SubmittedForward | None = None
+        # Forwards of the current scheduling round that are not yet submitted.
+        self._pending_plans: deque[BatchPlan] = deque()
+        self._closed = False
+
+    @property
+    def obligations(self) -> tuple[int, ...]:
+        return self.scheduler.capacity_obligations
+
+    @property
+    def group_usage(self) -> tuple[int, ...]:
+        return self.cache_manager.group_usage
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(
+            self.scheduler.waiting_count
+            or self.scheduler.active_count
+            or self._inflight is not None
+            or self._pending_plans
+        )
+
+    def submit(
+        self,
+        request_id: str,
+        prompt_token_ids: Sequence[int],
+        max_new_tokens: int,
+        stop_token_ids: Iterable[int] = (),
+    ) -> RequestState:
+        self._ensure_open()
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("request_id must be a nonempty string")
+        if request_id in self.scheduler.states:
+            raise ValueError(f"request_id {request_id!r} is already in use")
+        if type(max_new_tokens) is not int or max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be a nonnegative integer")
+        prompt = tuple(self._token_id(token) for token in prompt_token_ids)
+        stop_ids = frozenset(self._token_id(token) for token in stop_token_ids)
+        state = RequestState(
+            request_id=request_id,
+            prompt_token_ids=prompt,
+            max_new_tokens=max_new_tokens,
+            stop_token_ids=stop_ids,
+            status=RequestStatus.WAITING,
+            arrived_at=perf_counter(),
+            output_token_ids=[],
+        )
+        self.scheduler.states[request_id] = state
+
+        if max_new_tokens == 0:
+            state.status = RequestStatus.FINISHED
+            return state
+        if not prompt:
+            return self._reject(state, "positive output requires a nonempty prompt")
+        max_length = len(prompt) + max_new_tokens
+        if max_length > self.config.max_seq_len:
+            return self._reject(state, "request exceeds max_seq_len")
+
+        bound = self.cache_manager.capacity_bound(max_length)
+        if any(
+            required > capacity
+            for required, capacity in zip(bound, self.cache_manager.group_capacities)
+        ):
+            return self._reject(state, "request cannot fit cache capacity")
+        state._capacity_bound = bound
+        self.scheduler.enqueue(state)
+        return state
+
+    def submit_forward(self) -> bool:
+        """Submit the next forward in one round without waiting for completion."""
+        self._ensure_open()
+        if self._inflight is not None:
+            raise RuntimeError(
+                "retire the outstanding forward before submitting another"
+            )
+        if not self._pending_plans:
+            self.scheduler.admit_waiting(perf_counter())
+            self._pending_plans.extend(self.scheduler.plan_round())
+
+        while self._pending_plans:
+            plan = self._pending_plans.popleft()
+            # A request may have been cancelled after the round was planned.
+            work = tuple(
+                item
+                for item in plan.work
+                if item.state.status == RequestStatus.ACTIVE
+                and item.state.cache is not None
+            )
+            if not work:
+                continue
+            if len(work) != len(plan.work):
+                plan = BatchPlan(plan.kind, work)
+            try:
+                self._inflight = self.runner.submit(plan)
+            except BaseException:
+                self._pending_plans.clear()
+                raise
+            self._inflight.group_usage = self.group_usage
+            self._inflight.obligations = self.obligations
+            return True
+        return False
+
+    def retire_forward(self, wait: bool = False) -> list[TokenOutput]:
+        """Retire completed work; a failed/abandoned forward never commits."""
+        submitted = self._inflight
+        if submitted is None or not submitted.poll_completion(wait):
+            return []
+
+        self._inflight = None
+        retired_at = perf_counter()
+        try:
+            emitted = self._commit(submitted)
+        except BaseException:
+            self._pending_plans.clear()
+            self._record(submitted, retired_at, succeeded=False)
+            raise
+        self._record(submitted, retired_at, succeeded=True)
+        return emitted
+
+    def _commit(self, submitted: SubmittedForward) -> list[TokenOutput]:
+        """Advance progress and publish samples of a completed forward.
+
+        A failed forward commits nothing and raises its error, after releasing
+        any request cancelled while it was in flight.
+        """
+        if submitted.error is not None:
+            for item in submitted.plan.work:
+                if item.state.status == RequestStatus.CANCELLED:
+                    self.scheduler.release(item.state)
+            raise submitted.error
+
+        sampled_tokens: dict[str, int] = {}
+        if submitted.sample_buffer is not None:
+            sampled_ids = submitted.sample_buffer.tolist()
+            sampled_tokens = {
+                request_id: int(token_id)
+                for request_id, token_id in zip(
+                    submitted.sample_request_ids, sampled_ids
+                )
+            }
+        emitted: list[TokenOutput] = []
+        for item in submitted.plan.work:
+            state = item.state
+            cache = state.cache
+            if cache is None or state.status != RequestStatus.ACTIVE:
+                if state.status == RequestStatus.CANCELLED:
+                    self.scheduler.release(state)
+                continue
+            cache.advance(item.token_count)
+            token_id = sampled_tokens.get(state.request_id)
+            if token_id is None:
+                continue
+            state.output_token_ids.append(token_id)
+            timestamp = perf_counter()
+            state.output_timestamps.append(timestamp)
+            emitted.append(TokenOutput(state.request_id, token_id, timestamp))
+            if (
+                token_id in state.stop_token_ids
+                or len(state.output_token_ids) >= state.max_new_tokens
+            ):
+                state.status = RequestStatus.FINISHED
+                self.scheduler.release(state)
+        return emitted
+
+    def step(self) -> list[TokenOutput]:
+        """Run and retire one scheduling round, including both split forwards."""
+        if self._inflight is not None:
+            raise RuntimeError("retire the outstanding forward before calling step")
+        outputs: list[TokenOutput] = []
+        submitted = self.submit_forward()
+        while submitted:
+            outputs.extend(self.retire_forward(wait=True))
+            submitted = bool(self._pending_plans) and self.submit_forward()
+        return outputs
+
+    def cancel(self, request_id: str) -> None:
+        state = self.scheduler.states.get(request_id)
+        if state is None:
+            raise KeyError(request_id)
+        if state.status in (
+            RequestStatus.FINISHED,
+            RequestStatus.CANCELLED,
+            RequestStatus.REJECTED,
+        ):
+            return
+        if state.status == RequestStatus.WAITING:
+            self.scheduler.cancel_waiting(state)
+            return
+        state.status = RequestStatus.CANCELLED
+        is_submitted = self._inflight is not None and any(
+            item.state is state for item in self._inflight.plan.work
+        )
+        if not is_submitted:
+            self.scheduler.release(state)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        for state in tuple(self.scheduler.states.values()):
+            if state.status in (RequestStatus.WAITING, RequestStatus.ACTIVE):
+                self.cancel(state.request_id)
+        try:
+            self.retire_forward(wait=True)
+        finally:
+            if self._inflight is None:
+                for state in tuple(self.scheduler.states.values()):
+                    self.scheduler.release(state)
+                self._pending_plans.clear()
+                self._closed = True
+
+    def _record(
+        self,
+        submitted: SubmittedForward,
+        retired_at: float,
+        *,
+        succeeded: bool,
+    ) -> None:
+        if not self.record_metrics:
+            return
+        work = tuple(
+            item
+            for item in submitted.plan.work
+            if item.state.cache is not None
+            or item.state.status in (RequestStatus.FINISHED, RequestStatus.CANCELLED)
+        )
+        self.forward_records.append(
+            ForwardRecord(
+                kind=submitted.plan.kind,
+                request_ids=tuple(item.state.request_id for item in work),
+                token_counts=tuple(item.token_count for item in work),
+                telemetry=ForwardTelemetry(
+                    request_count=len(work),
+                    token_count=sum(item.token_count for item in work),
+                    duration=max(0.0, retired_at - submitted.started_at),
+                    group_usage=submitted.group_usage,
+                    obligations=submitted.obligations,
+                    submitted_at=submitted.started_at,
+                    retired_at=retired_at,
+                    succeeded=succeeded,
+                ),
+                execution_duration=self.runner.execution_duration(submitted),
+            )
+        )
+
+    @staticmethod
+    def _token_id(value: int) -> int:
+        if type(value) is not int:
+            raise ValueError("token IDs must be integers")
+        return value
+
+    @staticmethod
+    def _reject(state: RequestState, reason: str) -> RequestState:
+        state.status = RequestStatus.REJECTED
+        state.rejection_reason = reason
+        return state
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("generation engine is closed")
