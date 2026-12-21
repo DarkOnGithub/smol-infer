@@ -7,6 +7,7 @@ from time import perf_counter
 import torch
 from torch import Tensor
 
+from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager, CacheMetadata
 from smol_infer.engine.generation.scheduler import BatchPlan
 from smol_infer.model.base_model import BaseModel
@@ -143,8 +144,13 @@ class ModelRunner:
                 sample_rows.append((state.request_id, offset + item.token_count - 1))
             offset += item.token_count
 
-        input_ids = torch.tensor(token_ids, dtype=torch.long, device=self.device)
-        position_ids = torch.tensor(positions, dtype=torch.long, device=self.device)
+        input_ids = upload(token_ids, self.device)
+        position_ids = upload(positions, self.device)
+        row_indices = (
+            upload([row for _, row in sample_rows], self.device)
+            if sample_rows
+            else None
+        )
         sample_buffer: Tensor | None = None
         sample_request_ids = tuple(request_id for request_id, _ in sample_rows)
         error: BaseException | None = None
@@ -158,12 +164,7 @@ class ModelRunner:
                 position_ids,
                 forward_context=ForwardContext(cache=cache_context),
             )
-            if sample_rows:
-                row_indices = torch.tensor(
-                    [row for _, row in sample_rows],
-                    dtype=torch.long,
-                    device=hidden_states.device,
-                )
+            if row_indices is not None:
                 logits = self.model.compute_logits(
                     hidden_states.index_select(0, row_indices)
                 )
