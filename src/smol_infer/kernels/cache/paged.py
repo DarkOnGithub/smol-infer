@@ -1,6 +1,7 @@
 import torch
 
 from smol_infer.kernels.registry import register_kernel
+from smol_infer.telemetry import profiled
 
 
 def _validate_cache(cache: torch.Tensor) -> None:
@@ -20,6 +21,7 @@ def _validate_indices(indices: torch.Tensor, device: torch.device, name: str) ->
 
 
 @register_kernel(name="scatter_paged", backends={"cpu", "cuda"}, variant="torch")
+@profiled("scatter_paged.torch")
 def scatter_paged(
     cache: torch.Tensor,
     entries: torch.Tensor,
@@ -51,6 +53,7 @@ def scatter_paged(
 
 
 @register_kernel(name="gather_paged", backends={"cpu", "cuda"}, variant="torch")
+@profiled("gather_paged.torch")
 def gather_paged(
     cache: torch.Tensor,
     block_table: torch.Tensor,
@@ -79,6 +82,7 @@ def gather_paged(
 
 
 @register_kernel(name="gather_paged_batch", backends={"cpu", "cuda"}, variant="torch")
+@profiled("gather_paged_batch.torch")
 def gather_paged_batch(
     cache: torch.Tensor,
     block_tables: torch.Tensor,

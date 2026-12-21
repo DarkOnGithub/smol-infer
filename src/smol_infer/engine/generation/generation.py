@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from time import perf_counter
@@ -8,11 +9,7 @@ from torch import Tensor
 
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
-from smol_infer.engine.generation.records import (
-    ForwardRecord,
-    ForwardTelemetry,
-    TokenOutput,
-)
+from smol_infer.engine.generation.records import TokenOutput
 from smol_infer.engine.generation.runner import ModelRunner, SubmittedForward
 from smol_infer.engine.generation.sampler import GreedySampler
 from smol_infer.engine.generation.scheduler import (
@@ -22,6 +19,9 @@ from smol_infer.engine.generation.scheduler import (
     Scheduler,
 )
 from smol_infer.model.base_model import BaseModel
+from smol_infer.telemetry import CacheRecord, ForwardRecord, Telemetry
+
+logger = logging.getLogger(__name__)
 
 
 class GenerationEngine:
@@ -34,7 +34,7 @@ class GenerationEngine:
         config: SchedulerConfig,
         *,
         sampler: GreedySampler | Callable[[Tensor], Tensor] | None = None,
-        record_metrics: bool = False,
+        telemetry: Telemetry | None = None,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
@@ -45,10 +45,9 @@ class GenerationEngine:
             model,
             cache_manager,
             sampler=sample_fn,
-            record_execution_timing=record_metrics,
+            record_timing=telemetry is not None,
         )
-        self.record_metrics = record_metrics
-        self.forward_records: list[ForwardRecord] = []
+        self.telemetry = telemetry
         self._inflight: SubmittedForward | None = None
         # Forwards of the current scheduling round that are not yet submitted.
         self._pending_plans: deque[BatchPlan] = deque()
@@ -141,13 +140,22 @@ class GenerationEngine:
                 continue
             if len(work) != len(plan.work):
                 plan = BatchPlan(plan.kind, work)
+            usage_before = self.group_usage if self.telemetry is not None else ()
             try:
                 self._inflight = self.runner.submit(plan)
             except BaseException:
                 self._pending_plans.clear()
                 raise
-            self._inflight.group_usage = self.group_usage
-            self._inflight.obligations = self.obligations
+            if self.telemetry is not None:
+                usage = self.group_usage
+                self._inflight.cache_record = CacheRecord(
+                    reserve_duration=self._inflight.reserve_timer.duration(),
+                    blocks_allocated=tuple(
+                        after - before for before, after in zip(usage_before, usage)
+                    ),
+                    group_usage=usage,
+                    obligations=self.obligations,
+                )
             return True
         return False
 
@@ -211,6 +219,11 @@ class GenerationEngine:
             ):
                 state.status = RequestStatus.FINISHED
                 self.scheduler.release(state)
+                logger.debug(
+                    "finished request %s after %d tokens",
+                    state.request_id,
+                    len(state.output_token_ids),
+                )
         return emitted
 
     def step(self) -> list[TokenOutput]:
@@ -234,6 +247,7 @@ class GenerationEngine:
             RequestStatus.REJECTED,
         ):
             return
+        logger.debug("cancelled %s request %s", state.status.value, request_id)
         if state.status == RequestStatus.WAITING:
             self.scheduler.cancel_waiting(state)
             return
@@ -266,30 +280,19 @@ class GenerationEngine:
         *,
         succeeded: bool,
     ) -> None:
-        if not self.record_metrics:
+        if self.telemetry is None:
             return
-        work = tuple(
-            item
-            for item in submitted.plan.work
-            if item.state.cache is not None
-            or item.state.status in (RequestStatus.FINISHED, RequestStatus.CANCELLED)
-        )
-        self.forward_records.append(
+        work = submitted.plan.work
+        self.telemetry.forwards.append(
             ForwardRecord(
                 kind=submitted.plan.kind,
                 request_ids=tuple(item.state.request_id for item in work),
                 token_counts=tuple(item.token_count for item in work),
-                telemetry=ForwardTelemetry(
-                    request_count=len(work),
-                    token_count=sum(item.token_count for item in work),
-                    duration=max(0.0, retired_at - submitted.started_at),
-                    group_usage=submitted.group_usage,
-                    obligations=submitted.obligations,
-                    submitted_at=submitted.started_at,
-                    retired_at=retired_at,
-                    succeeded=succeeded,
-                ),
-                execution_duration=self.runner.execution_duration(submitted),
+                submitted_at=submitted.started_at,
+                retired_at=retired_at,
+                execution_duration=submitted.execution_timer.duration(),
+                cache=submitted.cache_record,
+                succeeded=succeeded,
             )
         )
 
@@ -303,6 +306,7 @@ class GenerationEngine:
     def _reject(state: RequestState, reason: str) -> RequestState:
         state.status = RequestStatus.REJECTED
         state.rejection_reason = reason
+        logger.debug("rejected request %s: %s", state.request_id, reason)
         return state
 
     def _ensure_open(self) -> None:

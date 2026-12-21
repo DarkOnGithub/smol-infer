@@ -12,6 +12,7 @@ from smol_infer.kernels.attention.paged_attention import (
     PagedAttentionSpec,
 )
 from smol_infer.kernels.registry import register_kernel
+from smol_infer.telemetry import profiled
 
 # FlashInfer's recommended size for merging split key/value chunks.
 _WORKSPACE_BYTES = 128 * 1024 * 1024
@@ -36,6 +37,7 @@ class FlashInferPagedAttention(PagedAttention):
         self._prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(workspace, "NHD")
         self._planned = self._decode
 
+    @profiled("paged_attention.flashinfer.plan")
     def plan(
         self,
         block_tables: Sequence[Sequence[int]],
@@ -90,6 +92,7 @@ class FlashInferPagedAttention(PagedAttention):
             sm_scale=spec.scale,
         )
 
+    @profiled("paged_attention.flashinfer.run")
     def run(self, query: Tensor, key_cache: Tensor, value_cache: Tensor) -> Tensor:
         return self._planned.run(query, (key_cache, value_cache))
 

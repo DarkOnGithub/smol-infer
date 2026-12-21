@@ -13,6 +13,7 @@ from smol_infer.kernels.attention.paged_attention import (
 )
 from smol_infer.kernels.cache.paged import gather_paged
 from smol_infer.kernels.registry import register_kernel
+from smol_infer.telemetry import profiled
 
 
 class SDPAPagedAttention(PagedAttention):
@@ -23,6 +24,7 @@ class SDPAPagedAttention(PagedAttention):
         self._requests: list[tuple[int, Tensor, Tensor]] = []
         self._query_lens: list[int] = []
 
+    @profiled("paged_attention.sdpa.plan")
     def plan(
         self,
         block_tables: Sequence[Sequence[int]],
@@ -38,6 +40,7 @@ class SDPAPagedAttention(PagedAttention):
             causal_mask = positions <= positions[seq_len - query_len :, None]
             self._requests.append((seq_len, block_table, causal_mask))
 
+    @profiled("paged_attention.sdpa.run")
     def run(self, query: Tensor, key_cache: Tensor, value_cache: Tensor) -> Tensor:
         outputs = []
         for request_query, (seq_len, block_table, causal_mask) in zip(

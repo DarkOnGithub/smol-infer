@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from math import prod
+import logging
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 
 import torch
@@ -10,157 +9,20 @@ import torch
 from smol_infer.components.mixins.attention_mixin import (
     AttentionMixin,
     CacheRetention,
-    TensorSpec,
 )
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.engine.cache.block_allocator import BlockAllocator
+from smol_infer.engine.cache.context import CacheContext, LayerCacheContext
+from smol_infer.engine.cache.metadata import (
+    CacheGroupMetadata,
+    CacheMetadata,
+    FullCacheGroupMetadata,
+    RecurrentCacheGroupMetadata,
+)
+from smol_infer.engine.cache.request_cache import RequestCache
+from smol_infer.engine.cache.storage import LayoutHook, allocate_layer_tensors
 
-LayoutHook = Callable[[TensorSpec, tuple[int, ...]], Sequence[int]]
-
-
-@dataclass(frozen=True, slots=True)
-class FullCacheGroupMetadata:
-    """Token-page coordinates for one full-attention cache group."""
-
-    block_table: tuple[int, ...]
-    slot_mapping: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class RecurrentCacheGroupMetadata:
-    """Committed and pending state slots for one recurrent cache group."""
-
-    state_slots: tuple[int, int] | None
-
-
-CacheGroupMetadata = FullCacheGroupMetadata | RecurrentCacheGroupMetadata
-
-
-@dataclass(frozen=True, slots=True)
-class CacheMetadata:
-    """Immutable CPU execution metadata shared by a request's cache groups.
-
-    Each group carries metadata specific to its retention strategy:
-    :class:`FullCacheGroupMetadata` for token pages or
-    :class:`RecurrentCacheGroupMetadata` for fixed-size recurrent state.
-    """
-
-    previous_seq_len: int
-    num_new_tokens: int
-    group_metadata: tuple[CacheGroupMetadata, ...]
-
-    @property
-    def total_seq_len(self) -> int:
-        return self.previous_seq_len + self.num_new_tokens
-
-    @property
-    def cached_lengths(self) -> tuple[int, ...]:
-        return (self.previous_seq_len,) * len(self.group_metadata)
-
-
-@dataclass(frozen=True, slots=True)
-class LayerCacheContext:
-    """Model-facing bindings for one attention layer's cache storage."""
-
-    group_index: int
-    tensors: Mapping[str, torch.Tensor]
-
-
-@dataclass(frozen=True, slots=True)
-class CacheContext:
-    """Read-only cache inputs for one model forward.
-
-    Reservations are ordered like requests in the model input. Layer bindings
-    expose the allocated tensors and group index without exposing the manager
-    or its allocation and request-lifecycle operations.
-    """
-
-    metadata: tuple[CacheMetadata, ...]
-    layer_caches: Mapping[int, LayerCacheContext]
-
-    def get_layer_cache(self, layer: AttentionMixin) -> LayerCacheContext:
-        return self.layer_caches[id(layer)]
-
-
-class RequestCache:
-    """Persistent block ownership and cached sequence length for one request.
-
-    Block tables are indexed by cache group. The caller owns this
-    object and calls :meth:`advance` after successful execution to record tokens
-    that have actually been written. Per-step slot mappings live separately in
-    :class:`CacheMetadata`; recurrent groups commit their pending state only
-    when the full reserved extent is advanced.
-    """
-
-    __slots__ = (
-        "_active",
-        "_block_tables",
-        "_cached_seq_len",
-        "_has_recurrent_groups",
-        "_owner_token",
-        "_recurrent_read_buffer",
-        "_reserved_seq_len",
-    )
-
-    _owner_token: object
-    _block_tables: tuple[tuple[int, ...], ...]
-    _cached_seq_len: int
-    _reserved_seq_len: int
-    _active: bool
-    _recurrent_read_buffer: int
-    _has_recurrent_groups: bool
-
-    def __init__(
-        self,
-        owner_token: object,
-        group_count: int,
-        has_recurrent_groups: bool = False,
-    ) -> None:
-        self._owner_token = owner_token
-        self._block_tables = ((),) * group_count
-        self._cached_seq_len = 0
-        self._reserved_seq_len = 0
-        self._active = True
-        self._recurrent_read_buffer = 0
-        self._has_recurrent_groups = has_recurrent_groups
-
-    @property
-    def block_tables(self) -> tuple[tuple[int, ...], ...]:
-        return self._block_tables
-
-    @property
-    def cached_seq_len(self) -> int:
-        return self._cached_seq_len
-
-    @property
-    def active(self) -> bool:
-        return self._active
-
-    def advance(self, num_tokens: int) -> None:
-        """Commit successful tokens; recurrent groups require a full reservation."""
-        if not self._active:
-            raise ValueError("RequestCache is inactive")
-        if type(num_tokens) is not int or num_tokens < 0:
-            raise ValueError("num_tokens must be a nonnegative integer")
-        reserved_extent = self._reserved_seq_len - self._cached_seq_len
-        cached_seq_len = self._cached_seq_len + num_tokens
-        if cached_seq_len > self._reserved_seq_len:
-            raise ValueError("Cannot advance beyond the last reserved sequence length")
-        if (
-            self._has_recurrent_groups
-            and reserved_extent > 0
-            and num_tokens != reserved_extent
-        ):
-            raise ValueError(
-                "Cannot partially advance when recurrent cache groups are present"
-            )
-        if (
-            self._has_recurrent_groups
-            and num_tokens == reserved_extent
-            and num_tokens > 0
-        ):
-            self._recurrent_read_buffer = 1 - self._recurrent_read_buffer
-        self._cached_seq_len = cached_seq_len
+logger = logging.getLogger(__name__)
 
 
 class CacheManager:
@@ -216,43 +78,25 @@ class CacheManager:
                 self._allocators.append(BlockAllocator(config.num_blocks))
             group_index = key_to_group[key]
 
-            tensors: dict[str, torch.Tensor] = {}
-            for tensor_spec in spec.tensors:
-                if tensor_spec.name in tensors:
-                    raise ValueError(
-                        f"Duplicate cache tensor name: {tensor_spec.name!r}"
-                    )
-                if spec.retention == CacheRetention.FULL:
-                    default_shape = (
-                        config.num_blocks,
-                        config.block_size,
-                        *tensor_spec.shape,
-                    )
-                else:
-                    default_shape = (
-                        config.num_blocks,
-                        2,
-                        *tensor_spec.shape,
-                    )
-                physical_shape = default_shape
-                if layout_hook is not None:
-                    physical_shape = tuple(layout_hook(tensor_spec, default_shape))
-                    if any(type(dim) is not int or dim < 0 for dim in physical_shape):
-                        raise ValueError(
-                            "Layout dimensions must be nonnegative integers"
-                        )
-                    if prod(physical_shape) != prod(default_shape):
-                        raise ValueError(
-                            "Layout must preserve the number of cache entries"
-                        )
-                tensors[tensor_spec.name] = torch.empty(
-                    physical_shape, dtype=tensor_spec.dtype, device=device
-                )
+            self._cache_tensors[layer_id] = allocate_layer_tensors(
+                spec, config, device, layout_hook
+            )
             self._layer_groups[layer_id] = group_index
             self._group_layers[group_index].append(layer)
-            self._cache_tensors[layer_id] = MappingProxyType(tensors)
 
         self._group_capacities = (config.num_blocks,) * len(self._allocators)
+        logger.debug(
+            "allocated %.1f MiB of cache on %s: %d groups of %d blocks",
+            sum(
+                tensor.nbytes
+                for tensors in self._cache_tensors.values()
+                for tensor in tensors.values()
+            )
+            / 2**20,
+            device,
+            len(self._allocators),
+            config.num_blocks,
+        )
 
     @property
     def group_count(self) -> int:

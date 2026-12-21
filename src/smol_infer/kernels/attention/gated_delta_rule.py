@@ -2,9 +2,17 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor, einsum
-from torch.nn import functional as F
 
 from smol_infer.kernels.registry import register_kernel
+from smol_infer.telemetry import profiled
+
+
+def _l2_normalize(x: Tensor, eps: float = 1e-6) -> Tensor:
+    """Normalize the last dimension with eps inside the root, as Qwen3.5 does.
+
+    ``F.normalize`` clamps the norm instead, which diverges for small vectors.
+    """
+    return x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + eps)
 
 
 @register_kernel(
@@ -12,6 +20,7 @@ from smol_infer.kernels.registry import register_kernel
     backends={"cpu", "cuda"},
     variant="torch",
 )
+@profiled("gated_delta_rule.torch")
 def gated_delta_rule(
     q: Tensor,
     k: Tensor,
@@ -34,8 +43,8 @@ def gated_delta_rule(
         state = initial_state.float()
 
     output_dtype = v.dtype
-    q = F.normalize(q.float(), p=2.0, dim=-1, eps=1e-6) * (key_dim**-0.5)
-    k = F.normalize(k.float(), p=2.0, dim=-1, eps=1e-6)
+    q = _l2_normalize(q.float()) * (key_dim**-0.5)
+    k = _l2_normalize(k.float())
     v = v.float()
     decay = log_decay.float().exp()
     beta = beta.float()

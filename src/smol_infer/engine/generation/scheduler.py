@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
 from smol_infer.config.scheduler_config import SchedulerConfig
-from smol_infer.engine.cache.cache_manager import CacheManager, RequestCache
+from smol_infer.engine.cache.cache_manager import CacheManager
+from smol_infer.engine.cache.request_cache import RequestCache
+
+logger = logging.getLogger(__name__)
 
 
 class RequestStatus(str, Enum):
@@ -126,6 +130,13 @@ class Scheduler:
             candidate = self._waiting[bypass_index]
             del self._waiting[bypass_index]
             head._queue_bypasses += 1
+            logger.debug(
+                "request %s bypasses %s, which lacks cache capacity (%d of %d)",
+                candidate.request_id,
+                head.request_id,
+                head._queue_bypasses,
+                self.config.max_queue_bypasses,
+            )
             self._admit(candidate, now)
 
     def release(self, state: RequestState) -> None:
@@ -299,3 +310,8 @@ class Scheduler:
         self._active[state.request_id] = state
         for group, amount in enumerate(state._capacity_bound):
             self._obligations[group] += amount
+        logger.debug(
+            "admitted request %s after %.1f ms",
+            state.request_id,
+            (now - state.arrived_at) * 1000,
+        )

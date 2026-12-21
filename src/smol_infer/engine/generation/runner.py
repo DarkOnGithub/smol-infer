@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from time import perf_counter
 
@@ -8,57 +10,14 @@ import torch
 from torch import Tensor
 
 from smol_infer.device import upload
-from smol_infer.engine.cache.cache_manager import CacheManager, CacheMetadata
+from smol_infer.engine.cache.cache_manager import CacheManager
+from smol_infer.engine.cache.metadata import CacheMetadata
 from smol_infer.engine.generation.scheduler import BatchPlan
 from smol_infer.model.base_model import BaseModel
 from smol_infer.model.forward_context import ForwardContext
+from smol_infer.telemetry import CacheRecord, Timer
 
-
-class ExecutionTimer:
-    """Time one model execution: host clock on CPU, stream events otherwise."""
-
-    __slots__ = (
-        "_end_event",
-        "_finished_at",
-        "_start_event",
-        "_start_recorded",
-        "_started_at",
-    )
-
-    def __init__(self, device: torch.device) -> None:
-        self._start_event = (
-            None
-            if device.type == "cpu"
-            else torch.Event(device=device, enable_timing=True)
-        )
-        self._start_recorded = False
-        self._end_event: torch.Event | None = None
-        self._started_at: float | None = None
-        self._finished_at: float | None = None
-
-    def start(self, stream: torch.Stream | None) -> None:
-        if self._start_event is None:
-            self._started_at = perf_counter()
-        else:
-            self._start_event.record(stream)
-            self._start_recorded = True
-
-    def stop(self, end_event: torch.Event | None = None) -> None:
-        """Accelerators pass the forward's recorded completion event."""
-        if self._start_event is None:
-            self._finished_at = perf_counter()
-        else:
-            self._end_event = end_event
-
-    def duration(self) -> float | None:
-        """Seconds; only valid once the forward has completed."""
-        if self._start_event is None:
-            if self._started_at is None or self._finished_at is None:
-                return None
-            return max(0.0, self._finished_at - self._started_at)
-        if not self._start_recorded or self._end_event is None:
-            return None
-        return max(0.0, self._start_event.elapsed_time(self._end_event) / 1000.0)
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -70,11 +29,12 @@ class SubmittedForward:
     started_at: float
     event: torch.Event | None
     error: BaseException | None = None
-    group_usage: tuple[int, ...] = ()
-    obligations: tuple[int, ...] = ()
     stream: torch.Stream | None = None
     completion_unknown: bool = False
-    timer: ExecutionTimer | None = None
+    # Set only when the engine records telemetry.
+    reserve_timer: Timer | None = None
+    execution_timer: Timer | None = None
+    cache_record: CacheRecord | None = None
 
     def poll_completion(self, wait: bool) -> bool:
         """Whether device work is done, blocking until it is if ``wait``."""
@@ -99,7 +59,7 @@ class ModelRunner:
         cache_manager: CacheManager,
         sampler: Callable[[Tensor], Tensor] | None = None,
         *,
-        record_execution_timing: bool = False,
+        record_timing: bool = False,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
@@ -108,7 +68,7 @@ class ModelRunner:
         else:
             self.sampler = sampler
         self.device = next(model.parameters()).device
-        self.record_execution_timing = record_execution_timing
+        self.record_timing = record_timing
 
     @torch.inference_mode()
     def submit(self, plan: BatchPlan) -> SubmittedForward:
@@ -118,21 +78,21 @@ class ModelRunner:
         event = None
         if self.device.type != "cpu":
             stream = torch.accelerator.current_stream(self.device)
-            event = torch.Event(
-                device=self.device, enable_timing=self.record_execution_timing
+            event = torch.Event(device=self.device)
+        reserve_timer = Timer() if self.record_timing else None
+        execution_timer = Timer(stream) if self.record_timing else None
+        with reserve_timer or nullcontext():
+            metadata = tuple(
+                self.cache_manager.reserve(item.state.cache, item.token_count)
+                for item in plan.work
             )
-        timer = ExecutionTimer(self.device) if self.record_execution_timing else None
-        metadata: list[CacheMetadata] = []
         token_ids: list[int] = []
         positions: list[int] = []
         sample_rows: list[tuple[str, int]] = []
         offset = 0
         for item in plan.work:
             state = item.state
-            cache = state.cache
-            cursor = cache.cached_seq_len
-            reservation = self.cache_manager.reserve(cache, item.token_count)
-            metadata.append(reservation)
+            cursor = state.cache.cached_seq_len
             for position in range(cursor, cursor + item.token_count):
                 if position < len(state.prompt_token_ids):
                     token_ids.append(state.prompt_token_ids[position])
@@ -157,48 +117,52 @@ class ModelRunner:
         completion_unknown = False
         try:
             cache_context = self.cache_manager.create_cache_context(metadata)
-            if timer is not None:
-                timer.start(stream)
-            hidden_states = self.model(
-                input_ids,
-                position_ids,
-                forward_context=ForwardContext(cache=cache_context),
-            )
-            if row_indices is not None:
-                logits = self.model.compute_logits(
-                    hidden_states.index_select(0, row_indices)
+            with execution_timer or nullcontext():
+                hidden_states = self.model(
+                    input_ids,
+                    position_ids,
+                    forward_context=ForwardContext(cache=cache_context),
                 )
-                sampled_tokens = self.sampler(logits)
-                sample_buffer = torch.empty_like(
-                    sampled_tokens,
-                    device="cpu",
-                    pin_memory=stream is not None,
-                )
-                sample_buffer.copy_(sampled_tokens, non_blocking=stream is not None)
+                if row_indices is not None:
+                    logits = self.model.compute_logits(
+                        hidden_states.index_select(0, row_indices)
+                    )
+                    sampled_tokens = self.sampler(logits)
+                    sample_buffer = torch.empty_like(
+                        sampled_tokens,
+                        device="cpu",
+                        pin_memory=stream is not None,
+                    )
+                    sample_buffer.copy_(sampled_tokens, non_blocking=stream is not None)
         except BaseException as caught:  # noqa: BLE001 - deferred until device retirement
             error = caught
         finally:
-            if event is None:
-                if timer is not None:
-                    timer.stop()
-            else:
+            if event is not None:
                 try:
                     event.record(stream)
-                    if timer is not None:
-                        timer.stop(event)
-                except BaseException as event_error:  # noqa: BLE001 - retain ownership
+                except BaseException as event_error:  # Retain ownership.
                     if error is None:
                         error = event_error
+                    else:
+                        # Only the first error reaches the caller.
+                        logger.error(
+                            "completion event failed after a forward error",
+                            exc_info=event_error,
+                        )
                     try:
                         stream.synchronize()
-                    except BaseException:  # noqa: BLE001 - completion remains unconfirmed
+                    except BaseException as sync_error:
                         completion_unknown = True
+                        logger.error(
+                            "cannot confirm forward completion; keeping its cache blocks",
+                            exc_info=sync_error,
+                        )
                     else:
                         event = None
 
         return SubmittedForward(
             plan,
-            tuple(metadata),
+            metadata,
             sample_request_ids,
             sample_buffer,
             started_at,
@@ -206,8 +170,6 @@ class ModelRunner:
             error,
             stream=stream,
             completion_unknown=completion_unknown,
-            timer=timer,
+            reserve_timer=reserve_timer,
+            execution_timer=execution_timer,
         )
-
-    def execution_duration(self, submitted: SubmittedForward) -> float | None:
-        return None if submitted.timer is None else submitted.timer.duration()
