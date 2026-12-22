@@ -6,7 +6,10 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from smol_infer.telemetry import profiled
 
+
+@profiled("upload")
 def upload(
     values: Sequence[Any], device: torch.device, dtype: torch.dtype = torch.long
 ) -> Tensor:
