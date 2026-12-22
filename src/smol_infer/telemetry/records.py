@@ -31,13 +31,11 @@ class HostTimes:
 class CacheRecord:
     """Cache state right after one forward's reservations.
 
-    Tuples have one entry per cache group. ``obligations`` are the blocks
-    promised to admitted requests.
+    Tuples have one entry per cache group.
     """
 
     blocks_allocated: tuple[int, ...]
     group_usage: tuple[int, ...]
-    obligations: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,8 +83,3 @@ class Telemetry:
     def peak_group_usage(self) -> tuple[int, ...]:
         """Most blocks allocated at once per cache group; empty without records."""
         return tuple(map(max, zip(*(r.cache.group_usage for r in self.forwards))))
-
-    @property
-    def peak_obligations(self) -> tuple[int, ...]:
-        """Most blocks promised at once per cache group; empty without records."""
-        return tuple(map(max, zip(*(r.cache.obligations for r in self.forwards))))

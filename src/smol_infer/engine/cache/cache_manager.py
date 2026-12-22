@@ -137,6 +137,21 @@ class CacheManager:
             for retention in self._group_retentions
         )
 
+    def additional_blocks(
+        self, request_cache: RequestCache, num_new_tokens: int
+    ) -> tuple[int, ...]:
+        """Return the per-group blocks ``reserve`` would allocate.
+
+        Blocks left over from a failed forward count as already held.
+        """
+        total_seq_len = request_cache.cached_seq_len + num_new_tokens
+        return tuple(
+            max(0, self._required_block_count(retention, total_seq_len) - len(table))
+            for retention, table in zip(
+                self._group_retentions, request_cache.block_tables
+            )
+        )
+
     def _required_block_count(
         self, retention: CacheRetention, total_seq_len: int
     ) -> int:
@@ -221,13 +236,7 @@ class CacheManager:
         total_seq_len = previous_seq_len + num_new_tokens
         block_size = self.config.block_size
         previous_tables = request_cache.block_tables
-        additional_counts = tuple(
-            max(
-                0,
-                self._required_block_count(retention, total_seq_len) - len(table),
-            )
-            for retention, table in zip(self._group_retentions, previous_tables)
-        )
+        additional_counts = self.additional_blocks(request_cache, num_new_tokens)
         for allocator, count in zip(self._allocators, additional_counts):
             if not allocator.can_allocate(count):
                 raise MemoryError("Insufficient free cache blocks")

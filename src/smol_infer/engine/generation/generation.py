@@ -54,10 +54,6 @@ class GenerationEngine:
         self._closed = False
 
     @property
-    def obligations(self) -> tuple[int, ...]:
-        return self.scheduler.capacity_obligations
-
-    @property
     def group_usage(self) -> tuple[int, ...]:
         return self.cache_manager.group_usage
 
@@ -106,13 +102,13 @@ class GenerationEngine:
         if max_length > self.config.max_seq_len:
             return self._reject(state, "request exceeds max_seq_len")
 
+        # Every request must fit alone, so the oldest can always finish.
         bound = self.cache_manager.capacity_bound(max_length)
         if any(
             required > capacity
             for required, capacity in zip(bound, self.cache_manager.group_capacities)
         ):
             return self._reject(state, "request cannot fit cache capacity")
-        state._capacity_bound = bound
         self.scheduler.enqueue(state)
         return state
 
@@ -157,7 +153,6 @@ class GenerationEngine:
                         after - before for before, after in zip(usage_before, usage)
                     ),
                     group_usage=usage,
-                    obligations=self.obligations,
                 )
             return True
         return False
