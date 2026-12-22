@@ -59,6 +59,7 @@ class CacheManager:
         self._cache_tensors: dict[int, Mapping[str, torch.Tensor]] = {}
         self._owner_token = object()
         key_to_group: dict[tuple, int] = {}
+        capacities: list[int] = []
 
         for layer in attention_layers:
             layer_id = id(layer)
@@ -75,18 +76,27 @@ class CacheManager:
                 self._group_keys.append(key)
                 self._group_retentions.append(spec.retention)
                 self._group_layers.append([])
-                self._allocators.append(BlockAllocator(config.num_blocks))
+                capacities.append(
+                    config.max_requests
+                    if spec.retention == CacheRetention.RECURRENT
+                    else config.num_blocks
+                )
+                self._allocators.append(BlockAllocator(capacities[-1]))
             group_index = key_to_group[key]
 
             self._cache_tensors[layer_id] = allocate_layer_tensors(
-                spec, config, device, layout_hook
+                spec,
+                capacities[group_index],
+                config.block_size,
+                device,
+                layout_hook,
             )
             self._layer_groups[layer_id] = group_index
             self._group_layers[group_index].append(layer)
 
-        self._group_capacities = (config.num_blocks,) * len(self._allocators)
+        self._group_capacities = tuple(capacities)
         logger.debug(
-            "allocated %.1f MiB of cache on %s: %d groups of %d blocks",
+            "allocated %.1f MiB of cache on %s: groups of %s blocks",
             sum(
                 tensor.nbytes
                 for tensors in self._cache_tensors.values()
@@ -94,8 +104,7 @@ class CacheManager:
             )
             / 2**20,
             device,
-            len(self._allocators),
-            config.num_blocks,
+            self._group_capacities,
         )
 
     @property
