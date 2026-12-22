@@ -19,7 +19,7 @@ from smol_infer.engine.generation.scheduler import (
     Scheduler,
 )
 from smol_infer.model.base_model import BaseModel
-from smol_infer.telemetry import CacheRecord, ForwardRecord, Telemetry
+from smol_infer.telemetry import CacheRecord, ForwardRecord, HostTimes, Telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -123,9 +123,12 @@ class GenerationEngine:
             raise RuntimeError(
                 "retire the outstanding forward before submitting another"
             )
+        schedule_duration = 0.0
         if not self._pending_plans:
-            self.scheduler.admit_waiting(perf_counter())
+            scheduled_at = perf_counter()
+            self.scheduler.admit_waiting(scheduled_at)
             self._pending_plans.extend(self.scheduler.plan_round())
+            schedule_duration = perf_counter() - scheduled_at
 
         while self._pending_plans:
             plan = self._pending_plans.popleft()
@@ -146,10 +149,10 @@ class GenerationEngine:
             except BaseException:
                 self._pending_plans.clear()
                 raise
+            self._inflight.schedule_duration = schedule_duration
             if self.telemetry is not None:
                 usage = self.group_usage
                 self._inflight.cache_record = CacheRecord(
-                    reserve_duration=self._inflight.reserve_timer.duration(),
                     blocks_allocated=tuple(
                         after - before for before, after in zip(usage_before, usage)
                     ),
@@ -162,11 +165,15 @@ class GenerationEngine:
     def retire_forward(self, wait: bool = False) -> list[TokenOutput]:
         """Retire completed work; a failed/abandoned forward never commits."""
         submitted = self._inflight
-        if submitted is None or not submitted.poll_completion(wait):
+        if submitted is None:
+            return []
+        polled_at = perf_counter()
+        if not submitted.poll_completion(wait):
             return []
 
         self._inflight = None
         retired_at = perf_counter()
+        submitted.wait_duration = retired_at - polled_at
         try:
             emitted = self._commit(submitted)
         except BaseException:
@@ -291,6 +298,14 @@ class GenerationEngine:
                 submitted_at=submitted.started_at,
                 retired_at=retired_at,
                 execution_duration=submitted.execution_timer.duration(),
+                host=HostTimes(
+                    schedule=submitted.schedule_duration,
+                    reserve=submitted.reserve_duration,
+                    prepare=submitted.prepare_duration,
+                    dispatch=submitted.dispatch_duration,
+                    wait=submitted.wait_duration,
+                    commit=perf_counter() - retired_at,
+                ),
                 cache=submitted.cache_record,
                 succeeded=succeeded,
             )

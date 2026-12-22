@@ -31,8 +31,13 @@ class SubmittedForward:
     error: BaseException | None = None
     stream: torch.Stream | None = None
     completion_unknown: bool = False
+    # Host seconds by phase; see telemetry.HostTimes.
+    schedule_duration: float = 0.0
+    reserve_duration: float = 0.0
+    prepare_duration: float = 0.0
+    dispatch_duration: float = 0.0
+    wait_duration: float = 0.0
     # Set only when the engine records telemetry.
-    reserve_timer: Timer | None = None
     execution_timer: Timer | None = None
     cache_record: CacheRecord | None = None
 
@@ -79,13 +84,13 @@ class ModelRunner:
         if self.device.type != "cpu":
             stream = torch.accelerator.current_stream(self.device)
             event = torch.Event(device=self.device)
-        reserve_timer = Timer() if self.record_timing else None
         execution_timer = Timer(stream) if self.record_timing else None
-        with reserve_timer or nullcontext():
-            metadata = tuple(
-                self.cache_manager.reserve(item.state.cache, item.token_count)
-                for item in plan.work
-            )
+        reserve_started_at = perf_counter()
+        metadata = tuple(
+            self.cache_manager.reserve(item.state.cache, item.token_count)
+            for item in plan.work
+        )
+        reserved_at = perf_counter()
         token_ids: list[int] = []
         positions: list[int] = []
         sample_rows: list[tuple[str, int]] = []
@@ -115,8 +120,10 @@ class ModelRunner:
         sample_request_ids = tuple(request_id for request_id, _ in sample_rows)
         error: BaseException | None = None
         completion_unknown = False
+        prepared_at = None
         try:
             cache_context = self.cache_manager.create_cache_context(metadata)
+            prepared_at = perf_counter()
             with execution_timer or nullcontext():
                 hidden_states = self.model(
                     input_ids,
@@ -160,6 +167,9 @@ class ModelRunner:
                     else:
                         event = None
 
+        dispatched_at = perf_counter()
+        if prepared_at is None:
+            prepared_at = dispatched_at
         return SubmittedForward(
             plan,
             metadata,
@@ -170,6 +180,8 @@ class ModelRunner:
             error,
             stream=stream,
             completion_unknown=completion_unknown,
-            reserve_timer=reserve_timer,
+            reserve_duration=reserved_at - reserve_started_at,
+            prepare_duration=prepared_at - reserved_at,
+            dispatch_duration=dispatched_at - prepared_at,
             execution_timer=execution_timer,
         )
