@@ -76,6 +76,9 @@ class Scheduler:
         self.config = config
         self.states: dict[str, RequestState] = {}
         self._waiting: deque[RequestState] = deque()
+        # Waiting entries [1, _unfit_until) do not fit. Admissions only add
+        # obligations, so this holds until a release.
+        self._unfit_until = 1
         self._active: dict[str, RequestState] = {}
         self._obligations = [0] * cache_manager.group_count
         self._last_decode: str | None = None
@@ -113,20 +116,25 @@ class Scheduler:
             head = self._waiting[0]
             if self._fits(head._capacity_bound):
                 self._admit(self._waiting.popleft(), now)
+                self._unfit_until = max(1, self._unfit_until - 1)
                 continue
 
             if head._queue_bypasses >= self.config.max_queue_bypasses:
                 return
+            # Indexing from the watermark keeps a blocked round proportional to
+            # new arrivals rather than to the queue length.
             bypass_index = next(
                 (
                     index
-                    for index, candidate in enumerate(self._waiting)
-                    if index > 0 and self._fits(candidate._capacity_bound)
+                    for index in range(self._unfit_until, len(self._waiting))
+                    if self._fits(self._waiting[index]._capacity_bound)
                 ),
                 None,
             )
             if bypass_index is None:
+                self._unfit_until = max(1, len(self._waiting))
                 return
+            self._unfit_until = bypass_index
             candidate = self._waiting[bypass_index]
             del self._waiting[bypass_index]
             head._queue_bypasses += 1
@@ -147,9 +155,11 @@ class Scheduler:
         self._active.pop(state.request_id, None)
         for group, amount in enumerate(state._capacity_bound):
             self._obligations[group] -= amount
+        self._unfit_until = 1
 
     def cancel_waiting(self, state: RequestState) -> None:
         self._waiting = deque(item for item in self._waiting if item is not state)
+        self._unfit_until = 1
         state.status = RequestStatus.CANCELLED
 
     def plan_round(self) -> tuple[BatchPlan, ...]:
