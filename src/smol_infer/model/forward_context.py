@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from smol_infer.engine.cache.cache_manager import CacheContext
+from smol_infer.engine.cache.context import CacheContext
 
 
 @dataclass
