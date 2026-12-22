@@ -83,7 +83,8 @@ class Scheduler:
         self._obligations = [0] * cache_manager.group_count
         self._last_decode: str | None = None
         self._last_prefill: str | None = None
-        self._decode_rounds_since_prefill = config.prefill_interval
+        # Consulted only when a round cannot hold both decode and prefill.
+        self._prefill_turn = True
 
     @property
     def capacity_obligations(self) -> tuple[int, ...]:
@@ -181,67 +182,72 @@ class Scheduler:
         if not ready_prefill and not ready_decode:
             return ()
 
-        prefill_due = bool(ready_prefill) and (
-            not ready_decode
-            or self._decode_rounds_since_prefill >= self.config.prefill_interval
+        # Chosen before alternation, which hides decoders that are still waiting.
+        prefill_limit = (
+            self.config.max_prefill_tokens
+            if ready_decode
+            else self.config.max_round_tokens
         )
-        if self.config.execution_mode == "mixed":
-            plan = self._mixed_plan(ready_decode, ready_prefill, prefill_due)
-            plans = (plan,) if plan.work else ()
-        else:
-            plans = self._split_plans(ready_decode, ready_prefill, prefill_due)
+        if ready_prefill and ready_decode and not self._round_fits_both():
+            if self._prefill_turn:
+                ready_decode = []
+            else:
+                ready_prefill = []
+            self._prefill_turn = not self._prefill_turn
 
-        did_prefill = any(item.is_prefill for plan in plans for item in plan.work)
-        did_decode = any(not item.is_prefill for plan in plans for item in plan.work)
-        if did_prefill:
-            self._decode_rounds_since_prefill = 0
-        elif did_decode:
-            self._decode_rounds_since_prefill += 1
-        return plans
+        if self.config.execution_mode == "mixed":
+            return (self._mixed_plan(ready_decode, ready_prefill, prefill_limit),)
+        return self._split_plans(ready_decode, ready_prefill, prefill_limit)
+
+    def _round_fits_both(self) -> bool:
+        """Whether one round has room for a decode token and a prefill token."""
+        config = self.config
+        if config.execution_mode == "split":
+            # Each class has its own forward, so only the round budget is shared.
+            return config.max_round_tokens > 1
+        return (
+            min(
+                config.max_round_tokens,
+                config.max_forward_tokens,
+                config.max_batch_requests,
+            )
+            > 1
+        )
 
     def _mixed_plan(
         self,
         decoders: list[RequestState],
         prefills: list[RequestState],
-        prefill_due: bool,
+        prefill_limit: int,
     ) -> BatchPlan:
-        ordered_classes = (prefills, decoders) if prefill_due else (decoders, prefills)
         budget = min(self.config.max_round_tokens, self.config.max_forward_tokens)
-        work: list[WorkItem] = []
-        for states in ordered_classes:
-            additions, budget = self._select(
-                states, budget, self.config.max_batch_requests - len(work)
-            )
-            work.extend(additions)
-            if len(work) >= self.config.max_batch_requests or budget == 0:
-                break
-        kind = self._kind(work)
-        return BatchPlan(kind, tuple(work))
+        slots = self.config.max_batch_requests
+        # Hold back one token and one slot so decoders cannot starve prefill.
+        reserved = 1 if prefills else 0
+        work = self._select(decoders, budget - reserved, slots - reserved)
+        # Each decoder takes exactly one token.
+        prefill_budget = min(budget - len(work), prefill_limit)
+        work += self._select(prefills, prefill_budget, slots - len(work))
+        return BatchPlan(self._kind(work), tuple(work))
 
     def _split_plans(
         self,
         decoders: list[RequestState],
         prefills: list[RequestState],
-        prefill_due: bool,
+        prefill_limit: int,
     ) -> tuple[BatchPlan, ...]:
-        round_left = self.config.max_round_tokens
-        decode_work: list[WorkItem] = []
-        prefill_work: list[WorkItem] = []
-        decode_budget = round_left
-        if prefill_due and prefills and decoders:
-            decode_budget = max(0, decode_budget - 1)
-        decode_budget = min(decode_budget, self.config.max_forward_tokens)
-        if decoders:
-            decode_work, unused = self._select(
-                decoders, decode_budget, self.config.max_batch_requests
-            )
-            round_left -= decode_budget - unused
-        if prefills and round_left > 0:
-            prefill_work, _ = self._select(
-                prefills,
-                min(round_left, self.config.max_forward_tokens),
-                self.config.max_batch_requests,
-            )
+        round_budget = self.config.max_round_tokens
+        forward_budget = self.config.max_forward_tokens
+        slots = self.config.max_batch_requests
+        # Prefill has its own forward, so only a round token needs holding back.
+        reserved = 1 if prefills else 0
+        decode_work = self._select(
+            decoders, min(round_budget - reserved, forward_budget), slots
+        )
+        prefill_budget = min(
+            round_budget - len(decode_work), forward_budget, prefill_limit
+        )
+        prefill_work = self._select(prefills, prefill_budget, slots)
         plans: list[BatchPlan] = []
         if decode_work:
             plans.append(BatchPlan(ForwardKind.DECODE, tuple(decode_work)))
@@ -254,9 +260,9 @@ class Scheduler:
         states: Sequence[RequestState],
         token_budget: int,
         request_budget: int,
-    ) -> tuple[list[WorkItem], int]:
-        if not states or token_budget <= 0 or request_budget <= 0:
-            return [], token_budget
+    ) -> list[WorkItem]:
+        if not states:
+            return []
         rotated = self._rotate(states, self._last_for(states))
         work: list[WorkItem] = []
         for state in rotated:
@@ -278,7 +284,7 @@ class Scheduler:
                 self._last_decode = state.request_id
             work.append(WorkItem(state, count, sample, is_prefill))
             token_budget -= count
-        return work, token_budget
+        return work
 
     def _last_for(self, states: Sequence[RequestState]) -> str | None:
         if states[0].is_prefilling:
