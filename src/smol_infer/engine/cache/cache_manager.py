@@ -32,15 +32,20 @@ class CacheManager:
     ``layout_hook(spec, default_shape)`` optionally selects a backend's physical
     shape, preserving the number of entries but allowing any axis order. FULL
     tensors default to ``(num_blocks, block_size, *spec.shape)``; RECURRENT
-    tensors default to ``(num_blocks, 2, *spec.shape)`` for committed and
-    pending state, with one physical block per nonempty request regardless of
-    ``block_size``. The hook receives the tensor name and dtype through
+    tensors default to ``(num_slots // 2, 2, *spec.shape)``. Their allocation
+    unit is one state slot, and a nonempty request holds two: committed and
+    pending state. The hook receives the tensor name and dtype through
     ``spec``. Reading/writing these layouts remains the backend's
     responsibility.
 
     Reservation/release operate only on CPU metadata, never tensor storage.
     Calls must be serialized by the engine. The caller must ensure GPU work
     has completed before releasing blocks; this class does not synchronize.
+
+    With prefix caching, ``commit`` publishes finished blocks under a hash of the
+    whole prefix they end, and ``match_prefix`` gives a new request references to
+    them. Published contents are never written again: matches cover full blocks
+    only, so a request's next tokens always go to blocks of its own.
     """
 
     def __init__(
@@ -77,7 +82,7 @@ class CacheManager:
                 self._group_retentions.append(spec.retention)
                 self._group_layers.append([])
                 capacities.append(
-                    config.max_requests
+                    2 * self._num_state_pairs(config)
                     if spec.retention == CacheRetention.RECURRENT
                     else config.num_blocks
                 )
@@ -86,7 +91,11 @@ class CacheManager:
 
             self._cache_tensors[layer_id] = allocate_layer_tensors(
                 spec,
-                capacities[group_index],
+                (
+                    self._num_state_pairs(config)
+                    if spec.retention == CacheRetention.RECURRENT
+                    else config.num_blocks
+                ),
                 config.block_size,
                 device,
                 layout_hook,
@@ -95,6 +104,12 @@ class CacheManager:
             self._group_layers[group_index].append(layer)
 
         self._group_capacities = tuple(capacities)
+        self._recurrent_groups = tuple(
+            index
+            for index, retention in enumerate(self._group_retentions)
+            if retention == CacheRetention.RECURRENT
+        )
+        self.prefix_caching = config.enable_prefix_caching and bool(self._allocators)
         logger.debug(
             "allocated %.1f MiB of cache on %s: groups of %s blocks",
             sum(
@@ -106,6 +121,18 @@ class CacheManager:
             device,
             self._group_capacities,
         )
+
+    @staticmethod
+    def _num_state_pairs(config: CacheConfig) -> int:
+        """Physical blocks of a RECURRENT group, each holding two state slots."""
+        if not config.enable_prefix_caching:
+            return config.max_requests
+        return config.max_requests + (config.num_state_snapshots + 1) // 2
+
+    @property
+    def needs_state_snapshots(self) -> bool:
+        """Whether prefix hits require recurrent state saved at their end."""
+        return self.prefix_caching and bool(self._recurrent_groups)
 
     @property
     def group_count(self) -> int:
@@ -122,7 +149,11 @@ class CacheManager:
 
     @property
     def group_usage(self) -> tuple[int, ...]:
-        """Return the number of allocated physical blocks in each group."""
+        """Return the blocks referenced by requests in each group.
+
+        Shared blocks count once. Unreferenced prefix blocks do not count,
+        because allocation can reclaim them.
+        """
         return tuple(
             capacity - allocator.num_available_blocks
             for capacity, allocator in zip(self._group_capacities, self._allocators)
@@ -158,7 +189,7 @@ class CacheManager:
         if retention == CacheRetention.FULL:
             block_size = self.config.block_size
             return (total_seq_len + block_size - 1) // block_size
-        return int(total_seq_len > 0)
+        return 2 if total_seq_len > 0 else 0
 
     def get_cache_tensors(self, layer: AttentionMixin) -> Mapping[str, torch.Tensor]:
         """Return the layer's preallocated tensors by their declared names."""
@@ -213,8 +244,141 @@ class CacheManager:
         return RequestCache(
             self._owner_token,
             self.group_count,
-            has_recurrent_groups=CacheRetention.RECURRENT in self._group_retentions,
+            recurrent_groups=self._recurrent_groups,
         )
+
+    def match_prefix(
+        self, request_cache: RequestCache, block_hashes: Sequence[bytes]
+    ) -> int:
+        """Move a request forward to the end of its longest reusable prefix.
+
+        ``block_hashes`` keys the request's leading full blocks. Leave out any
+        block holding its last known token, which must run to produce logits.
+        This can be repeated between forwards to pick up blocks published since;
+        blocks the request holds past its new start are released.
+
+        Returns the token length cached by every FULL group. It exceeds the
+        request's new ``cached_seq_len`` when no recurrent state was saved there,
+        so a snapshot at that length would let the next request reuse it all.
+        """
+        self._validate_request_cache(request_cache)
+        block_size = self.config.block_size
+        start = request_cache.cached_seq_len // block_size
+        depth, full_depth = self._match_depth(block_hashes, start)
+        if depth > start:
+            tables: list[tuple[int, ...]] = []
+            for allocator, retention, table in zip(
+                self._allocators, self._group_retentions, request_cache.block_tables
+            ):
+                # A recurrent state summarizes the whole prefix, so one is enough.
+                kept = start if retention == CacheRetention.FULL else 0
+                first = start if retention == CacheRetention.FULL else depth - 1
+                matched = tuple(map(allocator.lookup, block_hashes[first:depth]))
+                for block in matched:
+                    allocator.acquire(block)
+                allocator.release(reversed(table[kept:]))
+                tables.append(table[:kept] + matched)
+            request_cache._block_tables = tuple(tables)
+            request_cache._cached_seq_len = depth * block_size
+            request_cache._reserved_seq_len = request_cache._cached_seq_len
+        return full_depth * block_size
+
+    def _match_depth(
+        self, block_hashes: Sequence[bytes], start: int
+    ) -> tuple[int, int]:
+        """Return how many leading blocks are reusable, and how many have KV.
+
+        The first ``start`` blocks are taken as held already.
+        """
+        full = [
+            allocator
+            for allocator, retention in zip(self._allocators, self._group_retentions)
+            if retention == CacheRetention.FULL
+        ]
+        recurrent = [self._allocators[index] for index in self._recurrent_groups]
+        full_depth = start
+        while full_depth < len(block_hashes) and all(
+            allocator.lookup(block_hashes[full_depth]) is not None for allocator in full
+        ):
+            full_depth += 1
+        depth = full_depth
+        while depth > start and any(
+            allocator.lookup(block_hashes[depth - 1]) is None for allocator in recurrent
+        ):
+            depth -= 1
+        return depth, full_depth
+
+    def admission_blocks(
+        self, seq_len: int, block_hashes: Sequence[bytes]
+    ) -> tuple[int, ...]:
+        """Return the blocks a new request would add to those already in use.
+
+        Like ``capacity_bound``, minus the prefix blocks that other requests hold.
+        Matched blocks nobody holds still count, since using them takes capacity.
+        Saved recurrent states do too: each request soon needs two slots of its own.
+        """
+        bound = list(self.capacity_bound(seq_len))
+        depth, _ = self._match_depth(block_hashes, 0)
+        for group, (allocator, retention) in enumerate(
+            zip(self._allocators, self._group_retentions)
+        ):
+            if retention == CacheRetention.FULL:
+                bound[group] -= sum(
+                    allocator.is_referenced(allocator.lookup(block_hash))
+                    for block_hash in block_hashes[:depth]
+                )
+        return tuple(bound)
+
+    def commit(
+        self,
+        request_cache: RequestCache,
+        num_tokens: int,
+        block_hashes: Sequence[bytes],
+        *,
+        keep_state: bool,
+    ) -> None:
+        """Advance after successful execution, then publish finished blocks.
+
+        ``num_tokens`` must be positive, and ``block_hashes`` must cover every
+        full block up to the new length. If that length ends a block, the
+        recurrent state is published too. Without ``keep_state`` it is temporary:
+        the request's next temporary state replaces it, so a long output occupies
+        one slot rather than one per block. No tensor is copied: later forwards
+        read the published slot and write elsewhere.
+        """
+        self._validate_request_cache(request_cache)
+        block_size = self.config.block_size
+        first_new_block = request_cache.cached_seq_len // block_size
+        request_cache.advance(num_tokens)
+        num_full_blocks, partial = divmod(request_cache.cached_seq_len, block_size)
+
+        tables = list(request_cache.block_tables)
+        for group, (allocator, retention) in enumerate(
+            zip(self._allocators, self._group_retentions)
+        ):
+            table = tables[group]
+            if retention == CacheRetention.FULL:
+                for index in range(first_new_block, num_full_blocks):
+                    allocator.publish(table[index], block_hashes[index])
+                continue
+            committed, previous = table
+            if not allocator.is_exclusive(previous):
+                # The next forward would overwrite it; reserve a new slot instead.
+                allocator.release((previous,))
+                tables[group] = (committed,)
+            if partial:
+                continue
+            block_hash = block_hashes[num_full_blocks - 1]
+            allocator.publish(committed, block_hash)
+            if keep_state:
+                continue
+            rolling = request_cache._rolling_states.pop(group, None)
+            # The slot may have been reclaimed and now hold something else.
+            if rolling is not None and allocator.lookup(rolling[1]) == rolling[0]:
+                allocator.unpublish(rolling[0])
+            if allocator.lookup(block_hash) == committed:
+                request_cache._rolling_states[group] = (committed, block_hash)
+        request_cache._block_tables = tuple(tables)
 
     def reserve(
         self, request_cache: RequestCache, num_new_tokens: int
@@ -268,10 +432,8 @@ class CacheManager:
 
             state_slots = None
             if table:
-                state_slots = (
-                    table[0] * 2 + request_cache._recurrent_read_buffer,
-                    table[0] * 2 + (1 - request_cache._recurrent_read_buffer),
-                )
+                committed, pending = table
+                state_slots = (committed, pending)
             group_metadata.append(RecurrentCacheGroupMetadata(state_slots))
 
         request_cache._block_tables = tables
@@ -279,18 +441,19 @@ class CacheManager:
         return CacheMetadata(previous_seq_len, num_new_tokens, tuple(group_metadata))
 
     def release(self, request_cache: RequestCache) -> None:
-        """Return blocks after the caller ensures GPU work has completed.
+        """Drop block references after the caller ensures GPU work has completed.
 
         This method changes ownership metadata only; it does not synchronize
         the GPU or clear cache tensors.
         """
         self._validate_request_cache(request_cache)
         for allocator, blocks in zip(self._allocators, request_cache.block_tables):
-            allocator.release(blocks)
+            # Last block first: later blocks are useless without earlier ones, so
+            # they should be reclaimed sooner.
+            allocator.release(reversed(blocks))
         request_cache._block_tables = ((),) * self.group_count
         request_cache._cached_seq_len = 0
         request_cache._reserved_seq_len = 0
-        request_cache._recurrent_read_buffer = 0
         request_cache._active = False
 
     def _validate_request_cache(self, request_cache: RequestCache) -> None:

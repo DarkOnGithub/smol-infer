@@ -4,9 +4,10 @@ from __future__ import annotations
 
 
 class RequestCache:
-    """Persistent block ownership and cached sequence length for one request.
+    """Persistent block references and cached sequence length for one request.
 
-    Block tables are indexed by cache group. The caller owns this
+    Block tables are indexed by cache group. A recurrent group's table is its
+    committed state slot followed by its pending one. The caller owns this
     object and calls :meth:`advance` after successful execution to record tokens
     that have actually been written. Per-step slot mappings live separately in
     :class:`~smol_infer.engine.cache.metadata.CacheMetadata`; recurrent groups
@@ -20,10 +21,10 @@ class RequestCache:
         "_active",
         "_block_tables",
         "_cached_seq_len",
-        "_has_recurrent_groups",
         "_owner_token",
-        "_recurrent_read_buffer",
+        "_recurrent_groups",
         "_reserved_seq_len",
+        "_rolling_states",
     )
 
     _owner_token: object
@@ -31,22 +32,23 @@ class RequestCache:
     _cached_seq_len: int
     _reserved_seq_len: int
     _active: bool
-    _recurrent_read_buffer: int
-    _has_recurrent_groups: bool
+    _recurrent_groups: tuple[int, ...]
+    # The slot and hash of each recurrent group's latest temporary saved state.
+    _rolling_states: dict[int, tuple[int, bytes]]
 
     def __init__(
         self,
         owner_token: object,
         group_count: int,
-        has_recurrent_groups: bool = False,
+        recurrent_groups: tuple[int, ...] = (),
     ) -> None:
         self._owner_token = owner_token
         self._block_tables = ((),) * group_count
         self._cached_seq_len = 0
         self._reserved_seq_len = 0
         self._active = True
-        self._recurrent_read_buffer = 0
-        self._has_recurrent_groups = has_recurrent_groups
+        self._recurrent_groups = recurrent_groups
+        self._rolling_states = {}
 
     @property
     def block_tables(self) -> tuple[tuple[int, ...], ...]:
@@ -71,17 +73,17 @@ class RequestCache:
         if cached_seq_len > self._reserved_seq_len:
             raise ValueError("Cannot advance beyond the last reserved sequence length")
         if (
-            self._has_recurrent_groups
+            self._recurrent_groups
             and reserved_extent > 0
             and num_tokens != reserved_extent
         ):
             raise ValueError(
                 "Cannot partially advance when recurrent cache groups are present"
             )
-        if (
-            self._has_recurrent_groups
-            and num_tokens == reserved_extent
-            and num_tokens > 0
-        ):
-            self._recurrent_read_buffer = 1 - self._recurrent_read_buffer
+        if self._recurrent_groups and num_tokens > 0:
+            tables = list(self._block_tables)
+            for group in self._recurrent_groups:
+                committed, pending = tables[group]
+                tables[group] = (pending, committed)
+            self._block_tables = tuple(tables)
         self._cached_seq_len = cached_seq_len
