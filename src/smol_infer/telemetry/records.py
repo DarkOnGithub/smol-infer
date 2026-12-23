@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from smol_infer.engine.generation.scheduler import ForwardKind
+    from smol_infer.engine.generation.request import ForwardKind
 
 
 @dataclass(frozen=True, slots=True)

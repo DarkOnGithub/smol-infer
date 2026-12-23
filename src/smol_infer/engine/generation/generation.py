@@ -11,13 +11,13 @@ from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.generation.records import TokenOutput
-from smol_infer.engine.generation.runner import ModelRunner, SubmittedForward
-from smol_infer.engine.generation.scheduler import (
+from smol_infer.engine.generation.request import (
     BatchPlan,
     RequestState,
     RequestStatus,
-    Scheduler,
 )
+from smol_infer.engine.generation.runner import ModelRunner, SubmittedForward
+from smol_infer.engine.generation.scheduler import Scheduler
 from smol_infer.model.base_model import BaseModel
 from smol_infer.telemetry import CacheRecord, ForwardRecord, HostTimes, Telemetry
 

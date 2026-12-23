@@ -11,11 +11,11 @@ from torch import Tensor
 from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
+from smol_infer.engine.generation.request import BatchPlan, RequestState
 from smol_infer.engine.generation.sampling import (
     sample_tokens,
     upload_sampling_inputs,
 )
-from smol_infer.engine.generation.scheduler import BatchPlan, RequestState
 from smol_infer.model.base_model import BaseModel
 from smol_infer.model.forward_context import ForwardContext
 from smol_infer.telemetry import CacheRecord, Timer

@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 from smol_infer.device import upload
-from smol_infer.engine.generation.scheduler import RequestState
+from smol_infer.engine.generation.request import RequestState
 from smol_infer.telemetry import profiled
 
 # Probabilities become integer weights of about 2**31 in total. Integer sums are

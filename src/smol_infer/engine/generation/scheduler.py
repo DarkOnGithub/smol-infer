@@ -4,111 +4,23 @@ import logging
 from bisect import bisect_left, insort
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from enum import Enum
 
-from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
-from smol_infer.engine.cache.block_hash import hash_block
 from smol_infer.engine.cache.cache_manager import CacheManager
-from smol_infer.engine.cache.request_cache import RequestCache
+from smol_infer.engine.generation.batch_selector import BatchSelector
+from smol_infer.engine.generation.request import (
+    BatchPlan,
+    ForwardKind,
+    RequestState,
+    RequestStatus,
+    WorkItem,
+)
 
 logger = logging.getLogger(__name__)
 
 
-class RequestStatus(str, Enum):
-    WAITING = "waiting"
-    ACTIVE = "active"
-    FINISHED = "finished"
-    CANCELLED = "cancelled"
-    REJECTED = "rejected"
-
-
-class ForwardKind(str, Enum):
-    DECODE = "decode"
-    PREFILL = "prefill"
-    MIXED = "mixed"
-
-
-@dataclass(slots=True)
-class RequestState:
-    request_id: str
-    prompt_token_ids: tuple[int, ...]
-    max_new_tokens: int
-    stop_token_ids: frozenset[int]
-    status: RequestStatus
-    arrived_at: float
-    output_token_ids: list[int]
-    sampling: SamplingParams = GREEDY
-    # Prompt lengths where the caller expects other prompts to diverge.
-    cache_breakpoints: tuple[int, ...] = ()
-    cache: RequestCache | None = None
-    admitted_at: float | None = None
-    output_timestamps: list[float] = field(default_factory=list)
-    rejection_reason: str | None = None
-    # Known tokens to process before the next sample. Eviction adds the tokens
-    # generated so far, which are recomputed as if they were prompt.
-    prefill_length: int = field(init=False)
-    evictions: int = 0
-    # Cached tokens lost to evictions, minus those later found in the prefix
-    # cache; the rest are processed again.
-    recomputed_tokens: int = 0
-    # Tokens skipped by prefix hits, including after evictions.
-    prefix_hit_tokens: int = 0
-    # One chained hash per known full block; stays empty without prefix caching.
-    block_hashes: list[bytes] = field(default_factory=list, repr=False)
-    # Arrival order: older requests keep their cache ahead of younger ones.
-    _sequence: int = 0
-    _queue_bypasses: int = 0
-    _evicted_seq_len: int = 0
-    # Lengths where another request could use this one's recurrent state.
-    _state_stops: set[int] = field(default_factory=set)
-
-    def __post_init__(self) -> None:
-        self.prefill_length = len(self.prompt_token_ids)
-
-    def hash_blocks(self, seq_len: int, block_size: int) -> None:
-        """Extend ``block_hashes`` over the full blocks of the first ``seq_len``."""
-        prompt_length = len(self.prompt_token_ids)
-        for index in range(len(self.block_hashes), seq_len // block_size):
-            start, stop = index * block_size, (index + 1) * block_size
-            token_ids = self.prompt_token_ids[start:stop]
-            if stop > prompt_length:
-                token_ids += tuple(
-                    self.output_token_ids[
-                        max(0, start - prompt_length) : stop - prompt_length
-                    ]
-                )
-            parent = self.block_hashes[-1] if self.block_hashes else b""
-            self.block_hashes.append(hash_block(parent, token_ids))
-
-    @property
-    def is_prefilling(self) -> bool:
-        """Whether known tokens remain unprocessed. Requires an admitted cache."""
-        return self.cache.cached_seq_len < self.prefill_length
-
-
-@dataclass(frozen=True, slots=True)
-class WorkItem:
-    state: RequestState
-    token_count: int
-    sample: bool
-    # Fixed at planning time; the live cursor moves when the forward commits.
-    is_prefill: bool
-
-
-@dataclass(frozen=True, slots=True)
-class BatchPlan:
-    kind: ForwardKind
-    work: tuple[WorkItem, ...]
-
-    @property
-    def token_count(self) -> int:
-        return sum(item.token_count for item in self.work)
-
-
 class Scheduler:
-    """Admission, eviction, and fair, bounded work selection.
+    """Admission, eviction, and round planning.
 
     Admission sets aside blocks for a request's known tokens only. Output growth
     can therefore exhaust the cache, in which case the youngest requests are
@@ -127,10 +39,7 @@ class Scheduler:
         # release, or until a prompt block that one of them may share is ready.
         self._unfit_until = 1
         self._active: dict[str, RequestState] = {}
-        self._last_decode: str | None = None
-        self._last_prefill: str | None = None
-        # Consulted only when a round cannot hold both decode and prefill.
-        self._prefill_turn = True
+        self._selector = BatchSelector(cache_manager, config)
 
     @property
     def committed_blocks(self) -> tuple[int, ...]:
@@ -264,34 +173,16 @@ class Scheduler:
         if self.cache_manager.prefix_caching:
             ready_prefill = self._share_prefixes(ready_prefill)
 
-        # Chosen before alternation, which hides decoders that are still waiting.
-        prefill_limit = (
-            self.config.max_prefill_tokens
-            if ready_decode
-            else self.config.max_round_tokens
-        )
-        if ready_prefill and ready_decode and not self._round_fits_both():
-            if self._prefill_turn:
-                ready_decode = []
-            else:
-                ready_prefill = []
-            self._prefill_turn = not self._prefill_turn
-
-        mixed = self.config.execution_mode == "mixed"
-        select = self._select_mixed if mixed else self._select_split
-        work = self._make_room(select(ready_decode, ready_prefill, prefill_limit))
+        work = self._make_room(self._selector.select(ready_decode, ready_prefill))
         if not work:
             # Everything selected is waiting for blocks held by older requests.
             # The oldest can always run, because it may evict all the others.
             oldest = min(self._active.values(), key=lambda state: state._sequence)
-            budget = min(
-                self.config.max_round_tokens,
-                self.config.max_forward_tokens,
-                prefill_limit,
+            work = self._make_room(
+                self._selector.select_alone(oldest, decode_ready=bool(ready_decode))
             )
-            work = self._make_room(self._select([oldest], budget, 1))
 
-        if mixed:
+        if self.config.execution_mode == "mixed":
             return (BatchPlan(self._kind(work), tuple(work)),)
         # Decode runs first, so prefill cannot delay its tokens.
         decode_work = tuple(item for item in work if not item.is_prefill)
@@ -424,128 +315,6 @@ class Scheduler:
         logger.debug(
             "evicted request %s with %d cached tokens", state.request_id, cached_seq_len
         )
-
-    def _round_fits_both(self) -> bool:
-        """Whether one round has room for a decode token and a prefill token."""
-        config = self.config
-        if config.execution_mode == "split":
-            # Each class has its own forward, so only the round budget is shared.
-            return config.max_round_tokens > 1
-        return (
-            min(
-                config.max_round_tokens,
-                config.max_forward_tokens,
-                config.max_batch_requests,
-            )
-            > 1
-        )
-
-    def _select_mixed(
-        self,
-        decoders: list[RequestState],
-        prefills: list[RequestState],
-        prefill_limit: int,
-    ) -> list[WorkItem]:
-        budget = min(self.config.max_round_tokens, self.config.max_forward_tokens)
-        slots = self.config.max_batch_requests
-        # Hold back one token and one slot so decoders cannot starve prefill.
-        reserved = 1 if prefills else 0
-        work = self._select(decoders, budget - reserved, slots - reserved)
-        # Each decoder takes exactly one token.
-        prefill_budget = min(budget - len(work), prefill_limit)
-        work += self._select(prefills, prefill_budget, slots - len(work))
-        return work
-
-    def _select_split(
-        self,
-        decoders: list[RequestState],
-        prefills: list[RequestState],
-        prefill_limit: int,
-    ) -> list[WorkItem]:
-        round_budget = self.config.max_round_tokens
-        forward_budget = self.config.max_forward_tokens
-        slots = self.config.max_batch_requests
-        # Prefill has its own forward, so only a round token needs holding back.
-        reserved = 1 if prefills else 0
-        decode_work = self._select(
-            decoders, min(round_budget - reserved, forward_budget), slots
-        )
-        prefill_budget = min(
-            round_budget - len(decode_work), forward_budget, prefill_limit
-        )
-        return decode_work + self._select(prefills, prefill_budget, slots)
-
-    def _select(
-        self,
-        states: Sequence[RequestState],
-        token_budget: int,
-        request_budget: int,
-    ) -> list[WorkItem]:
-        if not states:
-            return []
-        rotated = self._rotate(states, self._last_for(states))
-        work: list[WorkItem] = []
-        for state in rotated:
-            if token_budget == 0 or len(work) == request_budget:
-                break
-            is_prefill = state.is_prefilling
-            if is_prefill:
-                count = self._prefill_count(state, token_budget)
-                sample = state.cache.cached_seq_len + count == state.prefill_length
-                self._last_prefill = state.request_id
-            else:
-                count = 1
-                sample = True
-                self._last_decode = state.request_id
-            work.append(WorkItem(state, count, sample, is_prefill))
-            token_budget -= count
-        return work
-
-    def _prefill_count(self, state: RequestState, token_budget: int) -> int:
-        """Size a prefill chunk, ending it where a recurrent state is worth saving.
-
-        States can only be saved between forwards, and are only reusable at block
-        boundaries. The useful stops are where this prompt departs from another,
-        as observed or as marked by the caller, and its last full block, for
-        prompts that extend it.
-        """
-        cursor = state.cache.cached_seq_len
-        limit = min(self.config.prefill_chunk_size, token_budget)
-        end = min(state.prefill_length, cursor + limit)
-        if not self.cache_manager.needs_state_snapshots:
-            return end - cursor
-        block_size = self.cache_manager.config.block_size
-        stops = {
-            length // block_size * block_size
-            for length in (*state.cache_breakpoints, state.prefill_length - 1)
-        }
-        stop = min(
-            (stop for stop in stops | state._state_stops if cursor < stop < end),
-            default=None,
-        )
-        if stop is not None:
-            return stop - cursor
-        aligned = end // block_size * block_size
-        # A budget smaller than a block must still make progress.
-        if end < state.prefill_length and aligned > cursor:
-            end = aligned
-        return end - cursor
-
-    def _last_for(self, states: Sequence[RequestState]) -> str | None:
-        if states[0].is_prefilling:
-            return self._last_prefill
-        return self._last_decode
-
-    @staticmethod
-    def _rotate(
-        states: Sequence[RequestState], last_id: str | None
-    ) -> tuple[RequestState, ...]:
-        if last_id is None:
-            return tuple(states)
-        for index, state in enumerate(states):
-            if state.request_id == last_id:
-                return tuple(states[index + 1 :]) + tuple(states[: index + 1])
-        return tuple(states)
 
     @staticmethod
     def _kind(work: Sequence[WorkItem]) -> ForwardKind:
