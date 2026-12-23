@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 
+from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.request_cache import RequestCache
@@ -37,6 +38,7 @@ class RequestState:
     status: RequestStatus
     arrived_at: float
     output_token_ids: list[int]
+    sampling: SamplingParams = GREEDY
     cache: RequestCache | None = None
     admitted_at: float | None = None
     output_timestamps: list[float] = field(default_factory=list)

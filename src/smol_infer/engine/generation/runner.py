@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from time import perf_counter
@@ -12,7 +11,11 @@ from torch import Tensor
 from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
-from smol_infer.engine.generation.scheduler import BatchPlan
+from smol_infer.engine.generation.sampling import (
+    sample_tokens,
+    upload_sampling_inputs,
+)
+from smol_infer.engine.generation.scheduler import BatchPlan, RequestState
 from smol_infer.model.base_model import BaseModel
 from smol_infer.model.forward_context import ForwardContext
 from smol_infer.telemetry import CacheRecord, Timer
@@ -62,16 +65,11 @@ class ModelRunner:
         self,
         model: BaseModel,
         cache_manager: CacheManager,
-        sampler: Callable[[Tensor], Tensor] | None = None,
         *,
         record_timing: bool = False,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
-        if sampler is None:
-            self.sampler = lambda logits: logits.argmax(dim=-1)
-        else:
-            self.sampler = sampler
         self.device = next(model.parameters()).device
         self.record_timing = record_timing
 
@@ -93,7 +91,8 @@ class ModelRunner:
         reserved_at = perf_counter()
         token_ids: list[int] = []
         positions: list[int] = []
-        sample_rows: list[tuple[str, int]] = []
+        sample_states: list[RequestState] = []
+        sample_rows: list[int] = []
         offset = 0
         for item in plan.work:
             state = item.state
@@ -106,18 +105,16 @@ class ModelRunner:
                     token_ids.append(state.output_token_ids[output_index])
                 positions.append(position)
             if item.sample:
-                sample_rows.append((state.request_id, offset + item.token_count - 1))
+                sample_states.append(state)
+                sample_rows.append(offset + item.token_count - 1)
             offset += item.token_count
 
         input_ids = upload(token_ids, self.device)
         position_ids = upload(positions, self.device)
-        row_indices = (
-            upload([row for _, row in sample_rows], self.device)
-            if sample_rows
-            else None
-        )
+        row_indices = upload(sample_rows, self.device) if sample_rows else None
+        sampling_inputs = upload_sampling_inputs(sample_states, self.device)
         sample_buffer: Tensor | None = None
-        sample_request_ids = tuple(request_id for request_id, _ in sample_rows)
+        sample_request_ids = tuple(state.request_id for state in sample_states)
         error: BaseException | None = None
         completion_unknown = False
         prepared_at = None
@@ -134,7 +131,7 @@ class ModelRunner:
                     logits = self.model.compute_logits(
                         hidden_states.index_select(0, row_indices)
                     )
-                    sampled_tokens = self.sampler(logits)
+                    sampled_tokens = sample_tokens(logits, sampling_inputs)
                     sample_buffer = torch.empty_like(
                         sampled_tokens,
                         device="cpu",

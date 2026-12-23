@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
+from random import getrandbits
 from time import perf_counter
 
-from torch import Tensor
-
+from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.generation.records import TokenOutput
 from smol_infer.engine.generation.runner import ModelRunner, SubmittedForward
-from smol_infer.engine.generation.sampler import GreedySampler
 from smol_infer.engine.generation.scheduler import (
     BatchPlan,
     RequestState,
@@ -33,18 +33,15 @@ class GenerationEngine:
         cache_manager: CacheManager,
         config: SchedulerConfig,
         *,
-        sampler: GreedySampler | Callable[[Tensor], Tensor] | None = None,
         telemetry: Telemetry | None = None,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
         self.config = config
         self.scheduler = Scheduler(cache_manager, config)
-        sample_fn = sampler.sample if isinstance(sampler, GreedySampler) else sampler
         self.runner = ModelRunner(
             model,
             cache_manager,
-            sampler=sample_fn,
             record_timing=telemetry is not None,
         )
         self.telemetry = telemetry
@@ -72,7 +69,15 @@ class GenerationEngine:
         prompt_token_ids: Sequence[int],
         max_new_tokens: int,
         stop_token_ids: Iterable[int] = (),
+        *,
+        sampling: SamplingParams = GREEDY,
     ) -> RequestState:
+        """Queue a request, greedy by default.
+
+        Each output's random number depends only on the seed and the output's
+        position. Without a seed, a random one is chosen and kept in the returned
+        state's ``sampling``.
+        """
         self._ensure_open()
         if not isinstance(request_id, str) or not request_id:
             raise ValueError("request_id must be a nonempty string")
@@ -80,6 +85,8 @@ class GenerationEngine:
             raise ValueError(f"request_id {request_id!r} is already in use")
         if type(max_new_tokens) is not int or max_new_tokens < 0:
             raise ValueError("max_new_tokens must be a nonnegative integer")
+        if sampling.seed is None:
+            sampling = replace(sampling, seed=getrandbits(64))
         prompt = tuple(self._token_id(token) for token in prompt_token_ids)
         stop_ids = frozenset(self._token_id(token) for token in stop_token_ids)
         state = RequestState(
@@ -90,6 +97,7 @@ class GenerationEngine:
             status=RequestStatus.WAITING,
             arrived_at=perf_counter(),
             output_token_ids=[],
+            sampling=sampling,
         )
         self.scheduler.states[request_id] = state
 
