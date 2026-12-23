@@ -74,6 +74,9 @@ class GenerationEngine:
     ) -> RequestState:
         """Queue a request, greedy by default.
 
+        The engine forgets a request once it ends, so keep the returned state to
+        read its results. Its ID can then be reused.
+
         Each output's random number depends only on the seed and the output's
         position. Without a seed, a random one is chosen and kept in the returned
         state's ``sampling``.
@@ -99,8 +102,6 @@ class GenerationEngine:
             output_token_ids=[],
             sampling=sampling,
         )
-        self.scheduler.states[request_id] = state
-
         if max_new_tokens == 0:
             state.status = RequestStatus.FINISHED
             return state
@@ -248,14 +249,9 @@ class GenerationEngine:
         return outputs
 
     def cancel(self, request_id: str) -> None:
+        """Stop a request. Does nothing if it has ended or was never submitted."""
         state = self.scheduler.states.get(request_id)
-        if state is None:
-            raise KeyError(request_id)
-        if state.status in (
-            RequestStatus.FINISHED,
-            RequestStatus.CANCELLED,
-            RequestStatus.REJECTED,
-        ):
+        if state is None or state.status == RequestStatus.CANCELLED:
             return
         logger.debug("cancelled %s request %s", state.status.value, request_id)
         if state.status == RequestStatus.WAITING:
@@ -271,9 +267,8 @@ class GenerationEngine:
     def close(self) -> None:
         if self._closed:
             return
-        for state in tuple(self.scheduler.states.values()):
-            if state.status in (RequestStatus.WAITING, RequestStatus.ACTIVE):
-                self.cancel(state.request_id)
+        for request_id in tuple(self.scheduler.states):
+            self.cancel(request_id)
         try:
             self.retire_forward(wait=True)
         finally:

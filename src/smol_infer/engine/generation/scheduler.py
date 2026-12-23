@@ -92,6 +92,7 @@ class Scheduler:
     def __init__(self, cache_manager: CacheManager, config: SchedulerConfig) -> None:
         self.cache_manager = cache_manager
         self.config = config
+        # Waiting and active requests, plus cancelled ones still in a forward.
         self.states: dict[str, RequestState] = {}
         # Always in arrival order, including evicted requests.
         self._waiting: deque[RequestState] = deque()
@@ -189,14 +190,20 @@ class Scheduler:
             self._admit(candidate, free, now)
 
     def release(self, state: RequestState) -> None:
+        """Free an ended request's cache and forget the request."""
         if state.cache is None:
             return
+        self._release_cache(state)
+        del self.states[state.request_id]
+
+    def _release_cache(self, state: RequestState) -> None:
         self.cache_manager.release(state.cache)
         state.cache = None
-        self._active.pop(state.request_id, None)
+        del self._active[state.request_id]
         self._unfit_until = 1
 
     def cancel_waiting(self, state: RequestState) -> None:
+        del self.states[state.request_id]
         self._waiting = deque(item for item in self._waiting if item is not state)
         self._unfit_until = 1
         state.status = RequestStatus.CANCELLED
@@ -297,7 +304,7 @@ class Scheduler:
     def _evict(self, state: RequestState) -> None:
         """Requeue an active request; its tokens are recomputed on readmission."""
         cached_seq_len = state.cache.cached_seq_len
-        self.release(state)
+        self._release_cache(state)
         state.prefill_length = len(state.prompt_token_ids) + len(state.output_token_ids)
         state.evictions += 1
         state.recomputed_tokens += cached_seq_len
