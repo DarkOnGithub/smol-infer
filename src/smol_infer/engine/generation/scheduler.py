@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from bisect import insort
+from bisect import bisect_left, insort
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -9,6 +9,7 @@ from enum import Enum
 
 from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
+from smol_infer.engine.cache.block_hash import hash_block
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.request_cache import RequestCache
 
@@ -39,6 +40,8 @@ class RequestState:
     arrived_at: float
     output_token_ids: list[int]
     sampling: SamplingParams = GREEDY
+    # Prompt lengths where the caller expects other prompts to diverge.
+    cache_breakpoints: tuple[int, ...] = ()
     cache: RequestCache | None = None
     admitted_at: float | None = None
     output_timestamps: list[float] = field(default_factory=list)
@@ -47,14 +50,37 @@ class RequestState:
     # generated so far, which are recomputed as if they were prompt.
     prefill_length: int = field(init=False)
     evictions: int = 0
-    # Cached tokens lost to evictions, each processed again after readmission.
+    # Cached tokens lost to evictions, minus those later found in the prefix
+    # cache; the rest are processed again.
     recomputed_tokens: int = 0
+    # Tokens skipped by prefix hits, including after evictions.
+    prefix_hit_tokens: int = 0
+    # One chained hash per known full block; stays empty without prefix caching.
+    block_hashes: list[bytes] = field(default_factory=list, repr=False)
     # Arrival order: older requests keep their cache ahead of younger ones.
     _sequence: int = 0
     _queue_bypasses: int = 0
+    _evicted_seq_len: int = 0
+    # Lengths where another request could use this one's recurrent state.
+    _state_stops: set[int] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self.prefill_length = len(self.prompt_token_ids)
+
+    def hash_blocks(self, seq_len: int, block_size: int) -> None:
+        """Extend ``block_hashes`` over the full blocks of the first ``seq_len``."""
+        prompt_length = len(self.prompt_token_ids)
+        for index in range(len(self.block_hashes), seq_len // block_size):
+            start, stop = index * block_size, (index + 1) * block_size
+            token_ids = self.prompt_token_ids[start:stop]
+            if stop > prompt_length:
+                token_ids += tuple(
+                    self.output_token_ids[
+                        max(0, start - prompt_length) : stop - prompt_length
+                    ]
+                )
+            parent = self.block_hashes[-1] if self.block_hashes else b""
+            self.block_hashes.append(hash_block(parent, token_ids))
 
     @property
     def is_prefilling(self) -> bool:
@@ -97,8 +123,8 @@ class Scheduler:
         # Always in arrival order, including evicted requests.
         self._waiting: deque[RequestState] = deque()
         self._next_sequence = 0
-        # Waiting entries [1, _unfit_until) do not fit. Committed blocks only
-        # grow until a release, so this holds until then.
+        # Waiting entries [1, _unfit_until) do not fit. That holds until a
+        # release, or until a prompt block that one of them may share is ready.
         self._unfit_until = 1
         self._active: dict[str, RequestState] = {}
         self._last_decode: str | None = None
@@ -110,12 +136,17 @@ class Scheduler:
     def committed_blocks(self) -> tuple[int, ...]:
         """Blocks active requests need for their known tokens and next output.
 
-        Covers blocks they already hold. Output growth can push it past capacity.
+        Covers blocks they already hold, counting shared ones once. Output growth
+        can push it past capacity.
         """
-        totals = [0] * self.cache_manager.group_count
+        totals = list(self.cache_manager.group_usage)
         for state in self._active.values():
-            length = max(state.prefill_length, state.cache.cached_seq_len + 1)
-            for group, amount in enumerate(self.cache_manager.capacity_bound(length)):
+            cached_seq_len = state.cache.cached_seq_len
+            length = max(state.prefill_length, cached_seq_len + 1)
+            missing = self.cache_manager.additional_blocks(
+                state.cache, length - cached_seq_len
+            )
+            for group, amount in enumerate(missing):
                 totals[group] += amount
         return tuple(totals)
 
@@ -230,6 +261,8 @@ class Scheduler:
         ]
         if not ready_prefill and not ready_decode:
             return ()
+        if self.cache_manager.prefix_caching:
+            ready_prefill = self._share_prefixes(ready_prefill)
 
         # Chosen before alternation, which hides decoders that are still waiting.
         prefill_limit = (
@@ -270,6 +303,72 @@ class Scheduler:
             plans.append(BatchPlan(ForwardKind.PREFILL, prefill_work))
         return tuple(plans)
 
+    def commit(self, item: WorkItem) -> None:
+        """Record that ``item`` ran successfully, publishing its finished blocks."""
+        cache = item.state.cache
+        if not self.cache_manager.prefix_caching:
+            cache.advance(item.token_count)
+            return
+        block_size = self.cache_manager.config.block_size
+        first_new_block = cache.cached_seq_len // block_size
+        seq_len = cache.cached_seq_len + item.token_count
+        item.state.hash_blocks(seq_len, block_size)
+        # One state per decoded block would crowd out those of prompts, which are
+        # likelier to be repeated.
+        self.cache_manager.commit(
+            cache,
+            item.token_count,
+            item.state.block_hashes,
+            keep_state=item.is_prefill,
+        )
+        if item.is_prefill and seq_len // block_size > first_new_block:
+            self._unfit_until = 1
+
+    def _share_prefixes(self, prefills: list[RequestState]) -> list[RequestState]:
+        """Reuse newly cached blocks, then return the requests to prefill now.
+
+        The rest wait for a request that is computing a prefix they share. Each
+        waits only for one that is further ahead, or as far and older, so at
+        least one request always proceeds. Waits are decided anew every round,
+        so they end if that request is cancelled or evicted.
+        """
+        for state in prefills:
+            if self._reuse_prefix(state):
+                self._unfit_until = 1
+        ordered = sorted(
+            prefills, key=lambda state: (-state.cache.cached_seq_len, state._sequence)
+        )
+        waiting: set[str] = set()
+        for index, state in enumerate(ordered):
+            cursor = state.cache.cached_seq_len
+            chunk = min(state.prefill_length - cursor, self.config.prefill_chunk_size)
+            for leader in ordered[:index]:
+                shared = self._shared_length(leader, state)
+                # Waiting can cost a round, so it must save half a chunk or more.
+                if (
+                    leader.cache.cached_seq_len < shared
+                    and 2 * (shared - cursor) >= chunk
+                ):
+                    leader._state_stops.add(shared)
+                    waiting.add(state.request_id)
+        return [state for state in prefills if state.request_id not in waiting]
+
+    def _shared_length(self, leader: RequestState, state: RequestState) -> int:
+        """Tokens ``state`` could reuse from ``leader``, or 0 if it has them all."""
+        block_size = self.cache_manager.config.block_size
+        start = state.cache.cached_seq_len // block_size
+        stop = min(
+            (state.prefill_length - 1) // block_size,
+            leader.prefill_length // block_size,
+        )
+        ours, theirs = state.block_hashes, leader.block_hashes
+        if start >= stop or ours[start] != theirs[start]:
+            return 0
+        # Hashes are chained, so every block after the first mismatch differs too.
+        return block_size * bisect_left(
+            range(stop), True, lo=start + 1, key=lambda i: ours[i] != theirs[i]
+        )
+
     def _make_room(self, work: list[WorkItem]) -> list[WorkItem]:
         """Drop items without blocks, after evicting requests younger than each.
 
@@ -277,10 +376,17 @@ class Scheduler:
         evicting it, and an older request can still take its blocks later.
         """
         manager = self.cache_manager
-        free = [
-            capacity - used
-            for capacity, used in zip(manager.group_capacities, manager.group_usage)
-        ]
+        promised = [0] * manager.group_count
+
+        def free_blocks() -> list[int]:
+            return [
+                capacity - used - taken
+                for capacity, used, taken in zip(
+                    manager.group_capacities, manager.group_usage, promised
+                )
+            ]
+
+        free = free_blocks()
         runnable: set[str] = set()
         # Oldest first, so an eviction never hits a request already given blocks.
         for item in sorted(work, key=lambda item: item.state._sequence):
@@ -292,22 +398,27 @@ class Scheduler:
                 youngest = max(self._active.values(), key=lambda s: s._sequence)
                 if youngest is state:
                     break
-                for group, table in enumerate(youngest.cache.block_tables):
-                    free[group] += len(table)
                 self._evict(youngest)
+                # Blocks it shared with other requests are still in use.
+                free = free_blocks()
             else:
                 for group, need in enumerate(needed):
-                    free[group] -= need
+                    promised[group] += need
+                free = free_blocks()
                 runnable.add(state.request_id)
         return [item for item in work if item.state.request_id in runnable]
 
     def _evict(self, state: RequestState) -> None:
-        """Requeue an active request; its tokens are recomputed on readmission."""
+        """Requeue an active request.
+
+        Readmission recomputes the tokens it no longer finds in the prefix cache.
+        """
         cached_seq_len = state.cache.cached_seq_len
         self._release_cache(state)
         state.prefill_length = len(state.prompt_token_ids) + len(state.output_token_ids)
         state.evictions += 1
         state.recomputed_tokens += cached_seq_len
+        state._evicted_seq_len = cached_seq_len
         state.status = RequestStatus.WAITING
         insort(self._waiting, state, key=lambda waiting: waiting._sequence)
         logger.debug(
@@ -379,13 +490,8 @@ class Scheduler:
                 break
             is_prefill = state.is_prefilling
             if is_prefill:
-                cursor = state.cache.cached_seq_len
-                count = min(
-                    state.prefill_length - cursor,
-                    self.config.prefill_chunk_size,
-                    token_budget,
-                )
-                sample = cursor + count == state.prefill_length
+                count = self._prefill_count(state, token_budget)
+                sample = state.cache.cached_seq_len + count == state.prefill_length
                 self._last_prefill = state.request_id
             else:
                 count = 1
@@ -394,6 +500,36 @@ class Scheduler:
             work.append(WorkItem(state, count, sample, is_prefill))
             token_budget -= count
         return work
+
+    def _prefill_count(self, state: RequestState, token_budget: int) -> int:
+        """Size a prefill chunk, ending it where a recurrent state is worth saving.
+
+        States can only be saved between forwards, and are only reusable at block
+        boundaries. The useful stops are where this prompt departs from another,
+        as observed or as marked by the caller, and its last full block, for
+        prompts that extend it.
+        """
+        cursor = state.cache.cached_seq_len
+        limit = min(self.config.prefill_chunk_size, token_budget)
+        end = min(state.prefill_length, cursor + limit)
+        if not self.cache_manager.needs_state_snapshots:
+            return end - cursor
+        block_size = self.cache_manager.config.block_size
+        stops = {
+            length // block_size * block_size
+            for length in (*state.cache_breakpoints, state.prefill_length - 1)
+        }
+        stop = min(
+            (stop for stop in stops | state._state_stops if cursor < stop < end),
+            default=None,
+        )
+        if stop is not None:
+            return stop - cursor
+        aligned = end // block_size * block_size
+        # A budget smaller than a block must still make progress.
+        if end < state.prefill_length and aligned > cursor:
+            end = aligned
+        return end - cursor
 
     def _last_for(self, states: Sequence[RequestState]) -> str | None:
         if states[0].is_prefilling:
@@ -419,16 +555,32 @@ class Scheduler:
             return ForwardKind.MIXED
         return ForwardKind.PREFILL if has_prefill else ForwardKind.DECODE
 
+    def blocks_to_admit(self, state: RequestState) -> tuple[int, ...]:
+        """Blocks that admitting ``state`` would add to ``committed_blocks``."""
+        if not self.cache_manager.prefix_caching:
+            return self.cache_manager.capacity_bound(state.prefill_length)
+        return self.cache_manager.admission_blocks(
+            state.prefill_length, self._reusable_hashes(state)
+        )
+
+    def _reusable_hashes(self, state: RequestState) -> list[bytes]:
+        block_size = self.cache_manager.config.block_size
+        state.hash_blocks(state.prefill_length, block_size)
+        # The last known token must run, because its logits are sampled.
+        return state.block_hashes[: (state.prefill_length - 1) // block_size]
+
     def _fits(self, state: RequestState, free: Sequence[int]) -> bool:
-        needed = self.cache_manager.capacity_bound(state.prefill_length)
+        needed = self.blocks_to_admit(state)
         return all(need <= available for need, available in zip(needed, free))
 
     def _admit(self, state: RequestState, free: list[int], now: float) -> None:
-        cache = self.cache_manager.create_request_cache()
-        state.cache = cache
+        # Counted before the request takes its own references to shared blocks.
+        needed = self.blocks_to_admit(state)
+        state.cache = self.cache_manager.create_request_cache()
+        if self.cache_manager.prefix_caching:
+            self._reuse_prefix(state)
         state.status = RequestStatus.ACTIVE
         self._active[state.request_id] = state
-        needed = self.cache_manager.capacity_bound(state.prefill_length)
         for group, amount in enumerate(needed):
             free[group] -= amount
         if state.admitted_at is not None:
@@ -440,3 +592,17 @@ class Scheduler:
             state.request_id,
             (now - state.arrived_at) * 1000,
         )
+
+    def _reuse_prefix(self, state: RequestState) -> bool:
+        """Skip prompt tokens cached by now, returning whether there were any."""
+        previous = state.cache.cached_seq_len
+        # KV may outlast the saved states: another prompt diverged there.
+        state._state_stops = {
+            self.cache_manager.match_prefix(state.cache, self._reusable_hashes(state))
+        }
+        current = state.cache.cached_seq_len
+        state.prefix_hit_tokens += current - previous
+        state.recomputed_tokens -= max(
+            0, min(current, state._evicted_seq_len) - previous
+        )
+        return current > previous

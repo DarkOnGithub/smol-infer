@@ -71,6 +71,7 @@ class GenerationEngine:
         stop_token_ids: Iterable[int] = (),
         *,
         sampling: SamplingParams = GREEDY,
+        cache_breakpoints: Iterable[int] = (),
     ) -> RequestState:
         """Queue a request, greedy by default.
 
@@ -80,6 +81,12 @@ class GenerationEngine:
         Each output's random number depends only on the seed and the output's
         position. Without a seed, a random one is chosen and kept in the returned
         state's ``sampling``.
+
+        ``cache_breakpoints`` are prompt lengths after which other prompts are
+        expected to differ, such as the end of a system prompt. With prefix
+        caching, models with recurrent layers save their state at the last full
+        block before each, so the next such prompt can reuse all of it.
+        Attention-only models can reuse any full block and ignore them.
         """
         self._ensure_open()
         if not isinstance(request_id, str) or not request_id:
@@ -92,6 +99,12 @@ class GenerationEngine:
             sampling = replace(sampling, seed=getrandbits(64))
         prompt = tuple(self._token_id(token) for token in prompt_token_ids)
         stop_ids = frozenset(self._token_id(token) for token in stop_token_ids)
+        breakpoints = tuple(cache_breakpoints)
+        if any(
+            type(length) is not int or not 0 < length <= len(prompt)
+            for length in breakpoints
+        ):
+            raise ValueError("cache_breakpoints must be lengths within the prompt")
         state = RequestState(
             request_id=request_id,
             prompt_token_ids=prompt,
@@ -101,6 +114,7 @@ class GenerationEngine:
             arrived_at=perf_counter(),
             output_token_ids=[],
             sampling=sampling,
+            cache_breakpoints=breakpoints,
         )
         if max_new_tokens == 0:
             state.status = RequestStatus.FINISHED
@@ -211,12 +225,11 @@ class GenerationEngine:
         emitted: list[TokenOutput] = []
         for item in submitted.plan.work:
             state = item.state
-            cache = state.cache
-            if cache is None or state.status != RequestStatus.ACTIVE:
+            if state.cache is None or state.status != RequestStatus.ACTIVE:
                 if state.status == RequestStatus.CANCELLED:
                     self.scheduler.release(state)
                 continue
-            cache.advance(item.token_count)
+            self.scheduler.commit(item)
             token_id = sampled_tokens.get(state.request_id)
             if token_id is None:
                 continue
