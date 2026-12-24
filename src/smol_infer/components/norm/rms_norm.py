@@ -25,11 +25,11 @@ class ZeroCenteredRMSNorm(BaseComponent):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: Tensor) -> Tensor:
-        input_dtype = hidden_states.dtype
-        values = hidden_states.float()
-        variance = values.square().mean(dim=-1, keepdim=True)
-        values = values * torch.rsqrt(variance + self.variance_epsilon)
-        return (values * (1.0 + self.weight.float())).to(input_dtype)
+        scale = 1.0 + self.weight.float()
+        normalized = F.rms_norm(
+            hidden_states.float(), scale.shape, scale, self.variance_epsilon
+        )
+        return normalized.to(hidden_states.dtype)
 
 
 @register_component("gated_rms_norm")
@@ -48,9 +48,8 @@ class GatedRMSNorm(BaseComponent):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: Tensor, gate: Tensor) -> Tensor:
-        input_dtype = hidden_states.dtype
-        values = hidden_states.float()
-        variance = values.square().mean(dim=-1, keepdim=True)
-        normalized = values * torch.rsqrt(variance + self.variance_epsilon)
-        normalized = normalized * self.weight.float()
-        return normalized.to(input_dtype) * F.silu(gate)
+        scale = self.weight.float()
+        normalized = F.rms_norm(
+            hidden_states.float(), scale.shape, scale, self.variance_epsilon
+        )
+        return normalized.to(hidden_states.dtype) * F.silu(gate)
