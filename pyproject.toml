@@ -9,14 +9,15 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "helion>=1.6.5",
+    "flashinfer-python>=0.7.8",
     "huggingface-hub>=0.30",
     "numpy>=2.5.3",
     "psutil>=7.2.2",
     "safetensors>=0.8.0",
     "tokenizers>=0.23.2",
     "torch>=2.14.0",
-    "transformers>=4.51",
+    # The adapter relies on cache and attention internals that change often.
+    "transformers>=5.26,<5.27",
     "triton>=3.8.0",
 ]
 

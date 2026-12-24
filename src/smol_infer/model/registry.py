@@ -49,6 +49,12 @@ def registered_models() -> tuple[ModelInfo, ...]:
     return tuple(_MODELS.values())
 
 
+def is_registered(config: Any) -> bool:
+    """Whether we implement one of a Hugging Face config's architectures."""
+    architectures = get_config_value(config, "architectures") or ()
+    return any(name in _MODELS for name in architectures)
+
+
 def resolve_model(config: Any) -> ModelInfo:
     """Return the model for a Hugging Face config, without loading weights.
 
