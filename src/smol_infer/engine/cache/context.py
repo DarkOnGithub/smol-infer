@@ -34,20 +34,23 @@ class LayerCacheContext:
 
 
 class PagedExecutors:
-    """A cache manager's ``paged_attention`` executors of one kernel variant.
+    """A cache manager's ``paged_attention`` executors.
 
+    ``variant`` names the kernel, or is ``None`` for the default of each spec.
     They outlive a forward because creating one can allocate a workspace and
     compile kernels. Layers of a cache group with equal specs share one.
     """
 
-    def __init__(self, variant: str) -> None:
+    def __init__(self, variant: str | None) -> None:
         self.variant = variant
         self._executors: dict[tuple[int, PagedAttentionSpec], PagedAttention] = {}
 
     def get(self, group_index: int, spec: PagedAttentionSpec) -> PagedAttention:
         executor = self._executors.get((group_index, spec))
         if executor is None:
-            factory = use_kernel("paged_attention", spec.device.type, self.variant)
+            factory = use_kernel(
+                "paged_attention", spec.device.type, self.variant, spec.dtype
+            )
             executor = self._executors[group_index, spec] = factory(spec)
         return executor
 

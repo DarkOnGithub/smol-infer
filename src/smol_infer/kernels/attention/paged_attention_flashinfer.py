@@ -170,7 +170,13 @@ class FlashInferPagedAttention(PagedAttention):
         )
 
 
-@register_kernel(name="paged_attention", variant="flashinfer", backends={"cuda"})
+@register_kernel(
+    name="paged_attention",
+    variant="flashinfer",
+    backends={"cuda"},
+    # FlashInfer cannot compile float32.
+    optimized_for={torch.bfloat16, torch.float16},
+)
 def flashinfer_paged_attention(spec: PagedAttentionSpec) -> PagedAttention:
     """Create the FlashInfer executor."""
     return FlashInferPagedAttention(spec)

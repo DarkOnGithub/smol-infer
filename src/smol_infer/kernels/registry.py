@@ -1,10 +1,22 @@
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from typing import Any, ParamSpec, TypeVar
+
+import torch
 
 _KernelParameters = ParamSpec("_KernelParameters")
 _KernelResult = TypeVar("_KernelResult")
 _SUPPORTED_BACKENDS = frozenset({"cpu", "cuda"})
-_KERNELS: dict[str, dict[str, tuple[Callable[..., Any], frozenset[str]]]] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _Kernel:
+    function: Callable[..., Any]
+    backends: frozenset[str]
+    optimized_for: frozenset[torch.dtype]
+
+
+_KERNELS: dict[str, dict[str, _Kernel]] = {}
 
 
 def _validate_backend(backend: str) -> None:
@@ -17,6 +29,7 @@ def register_kernel(
     name: str,
     variant: str,
     backends: Collection[str] = _SUPPORTED_BACKENDS,
+    optimized_for: Collection[torch.dtype] = (),
 ) -> Callable[
     [Callable[_KernelParameters, _KernelResult]],
     Callable[_KernelParameters, _KernelResult],
@@ -25,6 +38,8 @@ def register_kernel(
 
     Each ``(name, variant)`` pair identifies one callable implementation.
     Backend declarations constrain selection; they do not provide a fallback.
+    ``optimized_for`` lists the dtypes for which the variant is the default on its
+    backends. Leave it empty for the reference, the default for everything else.
 
     Raises:
         ValueError: If the name or variant is invalid or duplicated, or if
@@ -54,35 +69,56 @@ def register_kernel(
                 f"Kernel {name!r} variant {variant!r} is already registered"
             )
 
-        _KERNELS.setdefault(name, {})[variant] = (
-            kernel_function,
-            declared_backends,
+        _KERNELS.setdefault(name, {})[variant] = _Kernel(
+            kernel_function, declared_backends, frozenset(optimized_for)
         )
         return kernel_function
 
     return decorator
 
 
-def use_kernel(name: str, backend: str, variant: str) -> Callable[..., Any]:
+def _default_variant(
+    variants: dict[str, _Kernel], backend: str, dtype: torch.dtype | None
+) -> str | None:
+    """Prefer a variant optimized for ``dtype``, else take the reference."""
+    reference = None
+    for variant, kernel in variants.items():
+        if backend in kernel.backends:
+            if dtype in kernel.optimized_for:
+                return variant
+            if not kernel.optimized_for:
+                reference = variant
+    return reference
+
+
+def use_kernel(
+    name: str,
+    backend: str,
+    variant: str | None = None,
+    dtype: torch.dtype | None = None,
+) -> Callable[..., Any]:
     """Return the registered ``variant`` of a kernel for a backend.
 
-    There is no default variant: callers name the implementation they run.
+    Without a variant, return the one optimized for ``dtype`` on that backend, or
+    the reference if there is none. ``dtype`` does not affect a named variant.
 
     Raises:
         ValueError: If the kernel or variant is unknown, or if the selected
             implementation does not declare ``backend``.
     """
     _validate_backend(backend)
-    if not isinstance(variant, str) or not variant:
-        raise ValueError("Kernel variant must be a non-empty string")
-
     try:
         variants = _KERNELS[name]
     except KeyError:
         raise ValueError(f"Unknown kernel {name!r}") from None
 
+    if variant is None:
+        variant = _default_variant(variants, backend, dtype)
+        if variant is None:
+            raise ValueError(f"Kernel {name!r} has no default for {backend!r}")
+
     try:
-        kernel_function, declared_backends = variants[variant]
+        kernel = variants[variant]
     except KeyError:
         available_variants = ", ".join(sorted(variants))
         raise ValueError(
@@ -90,11 +126,11 @@ def use_kernel(name: str, backend: str, variant: str) -> Callable[..., Any]:
             f"available variants: {available_variants}"
         ) from None
 
-    if backend not in declared_backends:
-        declared = ", ".join(sorted(declared_backends))
+    if backend not in kernel.backends:
+        declared = ", ".join(sorted(kernel.backends))
         raise ValueError(
             f"Kernel {name!r} variant {variant!r} does not support "
             f"backend {backend!r}; declared backends: {declared}"
         )
 
-    return kernel_function
+    return kernel.function

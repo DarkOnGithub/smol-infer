@@ -53,8 +53,9 @@ class CacheManager:
     only, so a request's next tokens always go to blocks of its own.
 
     ``paged_attention`` names the ``paged_attention`` kernel variant that reads
-    FULL groups. ``flashinfer`` reads blocks in place, but needs CUDA and a head
-    size and dtype it can compile, and compiles on first use.
+    FULL groups. By default that is ``flashinfer`` for half precision on CUDA,
+    which reads blocks in place and compiles on first use, and ``sdpa`` otherwise.
+    Name ``sdpa`` for head sizes that FlashInfer cannot compile.
     """
 
     def __init__(
@@ -63,7 +64,7 @@ class CacheManager:
         config: CacheConfig,
         device: str | torch.device = "cuda",
         layout_hook: LayoutHook | None = None,
-        paged_attention: str = "sdpa",
+        paged_attention: str | None = None,
     ) -> None:
         self.config = config
         self._executors = PagedExecutors(paged_attention)
