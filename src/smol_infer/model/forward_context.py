@@ -7,9 +7,8 @@ from smol_infer.engine.cache.context import CacheContext
 class ForwardContext:
     """Per-forward inputs supplied by the scheduler.
 
-    Cached execution carries a read-only :class:`CacheContext`; allocation and
-    request lifecycle remain with the scheduler and ``CacheManager``. For one
-    request::
+    ``cache`` gives layers their cache operations; allocation and request
+    lifecycle remain with the scheduler and ``CacheManager``. For one request::
 
         metadata = manager.reserve(request, input_ids.numel())
         cache = manager.create_cache_context((metadata,))
@@ -21,4 +20,4 @@ class ForwardContext:
     Release request caches only after device work has completed.
     """
 
-    cache: CacheContext | None = None
+    cache: CacheContext

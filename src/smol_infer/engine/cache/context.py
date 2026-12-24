@@ -1,15 +1,28 @@
-"""Read-only cache view consumed by a model forward."""
+"""Cache operations a model uses during one packed forward."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Protocol
 
 import torch
+from torch import Tensor
 
 from smol_infer.components.mixins.attention_mixin import AttentionMixin
+from smol_infer.device import upload
 from smol_infer.engine.cache.metadata import CacheMetadata
+from smol_infer.kernels import (
+    PagedAttention,
+    PagedAttentionSpec,
+    scatter_paged,
+    use_kernel,
+)
+
+type States = tuple[Tensor, ...]
+type RecurrentStep = Callable[..., tuple[Tensor, States]]
+# Requests in a decode forward, and the most blocks any of them may read.
+type DecodeShape = tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,44 +30,275 @@ class LayerCacheContext:
     """Model-facing bindings for one attention layer's cache storage."""
 
     group_index: int
-    tensors: Mapping[str, torch.Tensor]
+    tensors: Mapping[str, Tensor]
+
+
+class PagedExecutors:
+    """A cache manager's ``paged_attention`` executors of one kernel variant.
+
+    They outlive a forward because creating one can allocate a workspace and
+    compile kernels. Layers of a cache group with equal specs share one.
+    """
+
+    def __init__(self, variant: str) -> None:
+        self.variant = variant
+        self._executors: dict[tuple[int, PagedAttentionSpec], PagedAttention] = {}
+
+    def get(self, group_index: int, spec: PagedAttentionSpec) -> PagedAttention:
+        executor = self._executors.get((group_index, spec))
+        if executor is None:
+            factory = use_kernel("paged_attention", spec.device.type, self.variant)
+            executor = self._executors[group_index, spec] = factory(spec)
+        return executor
+
+
+class _GroupInputs(Protocol):
+    """Device inputs of one forward that the layers of a cache group share.
+
+    The first ``load`` creates the tensors. Later ones overwrite them in place,
+    and only happen for decode forwards of an unchanged shape.
+    """
+
+    def load(self, metadata: Sequence[CacheMetadata]) -> None: ...
+
+
+class _TokenSlots:
+    """Physical slots of the pack's new keys and values."""
+
+    def __init__(self, group_index: int, device: torch.device) -> None:
+        self.group_index = group_index
+        self.device = device
+        self.slots: Tensor | None = None
+
+    def load(self, metadata: Sequence[CacheMetadata]) -> None:
+        self.slots = upload(
+            [
+                slot
+                for item in metadata
+                for slot in item.group_metadata[self.group_index].slot_mapping
+            ],
+            self.device,
+            out=self.slots,
+        )
+
+
+class _PlannedAttention:
+    """An attention executor planned for the pack."""
+
+    def __init__(self, group_index: int, executor: PagedAttention) -> None:
+        self.group_index = group_index
+        self.executor = executor
+
+    def load(self, metadata: Sequence[CacheMetadata]) -> None:
+        self.executor.plan(
+            [item.group_metadata[self.group_index].block_table for item in metadata],
+            [item.total_seq_len for item in metadata],
+            [item.num_new_tokens for item in metadata],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _RecurrentRows:
+    """Requests that add equally many tokens, so they form a rectangular batch.
+
+    ``tokens`` holds their packed positions, or ``None`` if they are the whole
+    pack. ``slots`` has a row of slots to read and a row to write.
+    ``has_history`` is ``None`` when every row has a committed state.
+    """
+
+    count: int
+    tokens: Tensor | None
+    slots: Tensor
+    has_history: Tensor | None
+
+    def batch(self, packed: Tensor) -> Tensor:
+        """Turn ``[tokens, ...]`` into ``[rows, time, ...]``."""
+        if self.tokens is not None:
+            packed = packed.index_select(0, self.tokens)
+        return packed.unflatten(0, (self.count, -1))
+
+    def read(self, cache: Tensor) -> Tensor:
+        """Copy the committed states, with zeros for requests that have none."""
+        states = cache.flatten(0, 1).index_select(0, self.slots[0])
+        if self.has_history is not None:
+            # Fill rather than multiply: unwritten slots may hold NaN.
+            mask = self.has_history.view(-1, *[1] * (states.ndim - 1))
+            states.masked_fill_(~mask, 0)
+        return states
+
+
+class _RecurrentBatches:
+    """The pack's requests, grouped by how many tokens they add."""
+
+    def __init__(self, group_index: int, device: torch.device) -> None:
+        self.group_index = group_index
+        self.device = device
+        self.batches: list[_RecurrentRows] = []
+
+    def _upload_slots(
+        self, metadata: Sequence[CacheMetadata], out: Tensor | None = None
+    ) -> Tensor:
+        slots = [item.group_metadata[self.group_index].state_slots for item in metadata]
+        return upload(list(zip(*slots)), self.device, out=out)
+
+    def load(self, metadata: Sequence[CacheMetadata]) -> None:
+        if self.batches:
+            # Decoding requests form a single batch in which only slots change.
+            self._upload_slots(metadata, out=self.batches[0].slots)
+            return
+        device = self.device
+        by_length: dict[int, list[tuple[int, CacheMetadata]]] = {}
+        offset = 0
+        for item in metadata:
+            by_length.setdefault(item.num_new_tokens, []).append((offset, item))
+            offset += item.num_new_tokens
+        for length, rows in by_length.items():
+            has_history = [item.previous_seq_len > 0 for _, item in rows]
+            tokens = None
+            if len(by_length) > 1:
+                tokens = upload(
+                    [start + index for start, _ in rows for index in range(length)],
+                    device,
+                )
+            self.batches.append(
+                _RecurrentRows(
+                    count=len(rows),
+                    tokens=tokens,
+                    slots=self._upload_slots([item for _, item in rows]),
+                    has_history=None
+                    if all(has_history)
+                    else upload(has_history, device, torch.bool),
+                )
+            )
 
 
 @dataclass(frozen=True, slots=True)
 class CacheContext:
-    """Read-only cache inputs for one model forward.
+    """Cache inputs and operations for one model forward.
 
-    Reservations are ordered like requests in the model input. Layer bindings
-    expose the allocated tensors and group index without exposing the manager
-    or its allocation and request-lifecycle operations.
+    Model tensors are packed: the first dimension holds the new tokens of every
+    request, in reservation order, whatever mix of prefill and decode that is.
+    Each reservation must add at least one token. Layers never see requests,
+    blocks, or slots; allocation and request lifecycle stay with the manager.
+
+    Host-built indices are uploaded by the first layer of a cache group and
+    reused by the others, so uploads do not grow with the number of layers.
+
+    ``decode_shape`` is set only for decode forwards to be recorded in a CUDA
+    graph. All host-built inputs then live in tensors that ``reload`` overwrites.
     """
 
     metadata: tuple[CacheMetadata, ...]
     layer_caches: Mapping[int, LayerCacheContext]
-    _shared: dict[tuple[Hashable, int, int], tuple[object, Any]] = field(
+    executors: PagedExecutors
+    decode_shape: DecodeShape | None = None
+    _shared: dict[Hashable, _GroupInputs] = field(
         default_factory=dict, repr=False, compare=False
     )
 
     def get_layer_cache(self, layer: AttentionMixin) -> LayerCacheContext:
         return self.layer_caches[id(layer)]
 
-    def shared[T](
-        self,
-        name: Hashable,
-        group_index: int,
-        rows: object,
-        build: Callable[[], T],
-    ) -> T:
-        """Return ``build()``, computed once per forward for a group and its rows.
+    def reload(self, metadata: Sequence[CacheMetadata]) -> None:
+        """Overwrite the inputs of a recorded forward for its next replay.
 
-        Layers of one cache group read identical indices, so the first layer
-        uploads them and the others reuse the device tensors. ``rows`` is the
-        metadata object, or tuple of them, that ``build`` reads; it is matched by
-        identity, which avoids hashing every slot mapping.
+        The reservations must have the ``decode_shape`` this was created with.
         """
-        key = (name, group_index, id(rows))
-        entry = self._shared.get(key)
-        if entry is None:
-            # Holding ``rows`` keeps its id from being reused within the forward.
-            entry = self._shared[key] = (rows, build())
-        return entry[1]
+        for inputs in self._shared.values():
+            inputs.load(metadata)
+
+    def _share[T: _GroupInputs](self, key: Hashable, create: Callable[[], T]) -> T:
+        inputs = self._shared.get(key)
+        if inputs is None:
+            inputs = self._shared[key] = create()
+            inputs.load(self.metadata)
+        return inputs
+
+    def attend(
+        self,
+        layer: AttentionMixin,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        scale: float | None = None,
+    ) -> Tensor:
+        """Store new keys and values, then attend causally to each request's history.
+
+        Inputs are ``[tokens, heads, dim]``; keys and values may have fewer
+        heads. Returns the shape of ``query``. ``scale`` defaults to
+        ``dim**-0.5``. The layer must declare FULL tensors ``key`` and ``value``.
+        """
+        self.write_kv(layer, key, value)
+        return self.run_attention(layer, query, scale)
+
+    def write_kv(self, layer: AttentionMixin, key: Tensor, value: Tensor) -> None:
+        """First half of :meth:`attend`, for models that split the two."""
+        cache = self.get_layer_cache(layer)
+        group = cache.group_index
+        key_cache = cache.tensors["key"]
+        slots = self._share(
+            ("slots", group), lambda: _TokenSlots(group, key_cache.device)
+        ).slots
+        scatter_paged(key_cache, key, slots)
+        scatter_paged(cache.tensors["value"], value, slots)
+
+    def run_attention(
+        self, layer: AttentionMixin, query: Tensor, scale: float | None = None
+    ) -> Tensor:
+        """Second half of :meth:`attend`: read the cache through the kernel."""
+        cache = self.get_layer_cache(layer)
+        group = cache.group_index
+        key_cache = cache.tensors["key"]
+        spec = PagedAttentionSpec(
+            num_heads=query.shape[1],
+            num_kv_heads=key_cache.shape[2],
+            head_dim=key_cache.shape[3],
+            block_size=key_cache.shape[1],
+            dtype=key_cache.dtype,
+            device=key_cache.device,
+            scale=scale,
+        )
+
+        def create() -> _PlannedAttention:
+            executor = self.executors.get(group, spec)
+            if self.decode_shape is not None:
+                executor = executor.fixed_decode(*self.decode_shape)
+            return _PlannedAttention(group, executor)
+
+        planned = self._share(("attention", group, spec), create)
+        return planned.executor.run(query, key_cache, cache.tensors["value"])
+
+    def run_recurrent(
+        self, layer: AttentionMixin, step: RecurrentStep, *inputs: Tensor
+    ) -> Tensor:
+        """Run ``step`` over each request's tokens, loading and storing its state.
+
+        ``inputs`` are packed ``[tokens, ...]``. ``step(states, *inputs)`` gets
+        them as ``[rows, time, ...]`` and returns its ``[rows, time, ...]``
+        output with the new states. States are ``[rows, *shape]`` in the order
+        the layer declares them, zeroed for new requests, and are copies that
+        ``step`` may modify. It is called once per distinct token count, so
+        decoding requests share a call, as do equally long prompt chunks.
+        """
+        cache = self.get_layer_cache(layer)
+        group = cache.group_index
+        tensors = tuple(cache.tensors.values())
+        batches = self._share(
+            ("recurrent", group),
+            lambda: _RecurrentBatches(group, tensors[0].device),
+        ).batches
+        output: Tensor | None = None
+        for rows in batches:
+            result, states = step(
+                tuple(rows.read(tensor) for tensor in tensors),
+                *(rows.batch(packed) for packed in inputs),
+            )
+            for tensor, state in zip(tensors, states, strict=True):
+                scatter_paged(tensor, state, rows.slots[1])
+            result = result.flatten(0, 1)
+            if rows.tokens is None:
+                return result
+            if output is None:
+                output = result.new_empty((inputs[0].shape[0], *result.shape[1:]))
+            output.index_copy_(0, rows.tokens, result)
+        return output

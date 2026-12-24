@@ -12,7 +12,12 @@ from smol_infer.components.mixins.attention_mixin import (
 )
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.engine.cache.block_allocator import BlockAllocator
-from smol_infer.engine.cache.context import CacheContext, LayerCacheContext
+from smol_infer.engine.cache.context import (
+    CacheContext,
+    DecodeShape,
+    LayerCacheContext,
+    PagedExecutors,
+)
 from smol_infer.engine.cache.metadata import (
     CacheGroupMetadata,
     CacheMetadata,
@@ -46,6 +51,10 @@ class CacheManager:
     whole prefix they end, and ``match_prefix`` gives a new request references to
     them. Published contents are never written again: matches cover full blocks
     only, so a request's next tokens always go to blocks of its own.
+
+    ``paged_attention`` names the ``paged_attention`` kernel variant that reads
+    FULL groups. ``flashinfer`` reads blocks in place, but needs CUDA and a head
+    size and dtype it can compile, and compiles on first use.
     """
 
     def __init__(
@@ -54,8 +63,10 @@ class CacheManager:
         config: CacheConfig,
         device: str | torch.device = "cuda",
         layout_hook: LayoutHook | None = None,
+        paged_attention: str = "sdpa",
     ) -> None:
         self.config = config
+        self._executors = PagedExecutors(paged_attention)
         self._allocators: list[BlockAllocator] = []
         self._group_keys: list[tuple] = []
         self._group_retentions: list[CacheRetention] = []
@@ -103,6 +114,12 @@ class CacheManager:
             self._layer_groups[layer_id] = group_index
             self._group_layers[group_index].append(layer)
 
+        self._layer_caches = MappingProxyType(
+            {
+                layer_id: LayerCacheContext(self._layer_groups[layer_id], tensors)
+                for layer_id, tensors in self._cache_tensors.items()
+            }
+        )
         self._group_capacities = tuple(capacities)
         self._recurrent_groups = tuple(
             index
@@ -198,12 +215,17 @@ class CacheManager:
     def get_group_index(self, layer: AttentionMixin) -> int:
         return self._layer_groups[id(layer)]
 
-    def create_cache_context(self, metadata: Sequence[CacheMetadata]) -> CacheContext:
+    def create_cache_context(
+        self,
+        metadata: Sequence[CacheMetadata],
+        decode_shape: DecodeShape | None = None,
+    ) -> CacheContext:
         """Bind reservations to model-facing per-layer cache tensors.
 
         The scheduler calls this after reserving request capacity, then passes
         the returned view through ``ForwardContext``. The model never needs the
-        manager itself.
+        manager itself. ``decode_shape`` makes the context reloadable, which a
+        recorded decode forward needs; see :meth:`CacheContext.reload`.
         """
         reservations = tuple(metadata)
         for reservation in reservations:
@@ -225,14 +247,9 @@ class CacheManager:
                         "recurrent cache group metadata has the wrong type"
                     )
 
-        layer_caches = {
-            layer_id: LayerCacheContext(
-                group_index=self._layer_groups[layer_id],
-                tensors=tensors,
-            )
-            for layer_id, tensors in self._cache_tensors.items()
-        }
-        return CacheContext(reservations, MappingProxyType(layer_caches))
+        return CacheContext(
+            reservations, self._layer_caches, self._executors, decode_shape
+        )
 
     def get_group_layers(self, group_index: int) -> tuple[AttentionMixin, ...]:
         if type(group_index) is not int or not 0 <= group_index < self.group_count:

@@ -3,11 +3,18 @@ from abc import ABC, abstractmethod
 from torch import Tensor, nn
 
 from smol_infer.components.base_component import validate_prefix
+from smol_infer.components.mixins.attention_mixin import AttentionMixin
 from smol_infer.config.engine_config import EngineConfig
 from smol_infer.model.forward_context import ForwardContext
 
+
 class BaseModel(nn.Module, ABC):
     """Common contract for decoder models used by the inference engine."""
+
+    # Whether decode forwards may be recorded in a device graph. Replays skip all
+    # Python code, so a forward must not read tensors back to the host, branch on
+    # their values, or keep state outside its cache.
+    supports_decode_graphs: bool = True
 
     def __init__(self, *, config: EngineConfig, prefix: str) -> None:
         validate_prefix(prefix)
@@ -15,6 +22,10 @@ class BaseModel(nn.Module, ABC):
         super().__init__()
         self.prefix = prefix
         self.model_config = config.model_config
+
+    def cache_layers(self) -> list[AttentionMixin]:
+        """Return the layers a ``CacheManager`` must allocate storage for."""
+        return [layer for layer in self.modules() if isinstance(layer, AttentionMixin)]
 
     @abstractmethod
     def forward(
@@ -24,7 +35,11 @@ class BaseModel(nn.Module, ABC):
         *,
         forward_context: ForwardContext,
     ) -> Tensor:
-        """Return hidden states for the supplied tokens."""
+        """Return ``[tokens, hidden]`` states for packed ``[tokens]`` inputs.
+
+        The pack holds the new tokens of every request in reservation order;
+        positions are absolute within each request.
+        """
         raise NotImplementedError
 
     @abstractmethod

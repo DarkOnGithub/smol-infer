@@ -11,7 +11,8 @@ from torch import Tensor
 from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
-from smol_infer.engine.generation.request import BatchPlan, RequestState
+from smol_infer.engine.generation.decode_graphs import DecodeGraphs
+from smol_infer.engine.generation.request import BatchPlan, ForwardKind, RequestState
 from smol_infer.engine.generation.sampling import (
     sample_tokens,
     upload_sampling_inputs,
@@ -67,11 +68,19 @@ class ModelRunner:
         cache_manager: CacheManager,
         *,
         record_timing: bool = False,
+        decode_graphs: bool = True,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
         self.device = next(model.parameters()).device
         self.record_timing = record_timing
+        self.decode_graphs = (
+            DecodeGraphs(model, cache_manager)
+            if decode_graphs
+            and self.device.type == "cuda"
+            and model.supports_decode_graphs
+            else None
+        )
 
     @torch.inference_mode()
     def submit(self, plan: BatchPlan) -> SubmittedForward:
@@ -109,28 +118,19 @@ class ModelRunner:
                 sample_rows.append(offset + item.token_count - 1)
             offset += item.token_count
 
-        input_ids = upload(token_ids, self.device)
-        position_ids = upload(positions, self.device)
-        row_indices = upload(sample_rows, self.device) if sample_rows else None
         sampling_inputs = upload_sampling_inputs(sample_states, self.device)
         sample_buffer: Tensor | None = None
         sample_request_ids = tuple(state.request_id for state in sample_states)
         error: BaseException | None = None
         completion_unknown = False
-        prepared_at = None
+        prepared_at = perf_counter()
         try:
-            cache_context = self.cache_manager.create_cache_context(metadata)
-            prepared_at = perf_counter()
             with execution_timer or nullcontext():
-                hidden_states = self.model(
-                    input_ids,
-                    position_ids,
-                    forward_context=ForwardContext(cache=cache_context),
-                )
-                if row_indices is not None:
-                    logits = self.model.compute_logits(
-                        hidden_states.index_select(0, row_indices)
-                    )
+                if self.decode_graphs is not None and plan.kind == ForwardKind.DECODE:
+                    logits = self.decode_graphs.run(token_ids, positions, metadata)
+                else:
+                    logits = self._forward(token_ids, positions, metadata, sample_rows)
+                if logits is not None:
                     sampled_tokens = sample_tokens(logits, sampling_inputs)
                     sample_buffer = torch.empty_like(
                         sampled_tokens,
@@ -165,8 +165,6 @@ class ModelRunner:
                         event = None
 
         dispatched_at = perf_counter()
-        if prepared_at is None:
-            prepared_at = dispatched_at
         return SubmittedForward(
             plan,
             metadata,
@@ -182,3 +180,23 @@ class ModelRunner:
             dispatch_duration=dispatched_at - prepared_at,
             execution_timer=execution_timer,
         )
+
+    def _forward(
+        self,
+        token_ids: list[int],
+        positions: list[int],
+        metadata: tuple[CacheMetadata, ...],
+        sample_rows: list[int],
+    ) -> Tensor | None:
+        """Run the model and return logits of ``sample_rows``, if there are any."""
+        hidden_states = self.model(
+            upload(token_ids, self.device),
+            upload(positions, self.device),
+            forward_context=ForwardContext(
+                cache=self.cache_manager.create_cache_context(metadata)
+            ),
+        )
+        if not sample_rows:
+            return None
+        rows = upload(sample_rows, self.device)
+        return self.model.compute_logits(hidden_states.index_select(0, rows))
