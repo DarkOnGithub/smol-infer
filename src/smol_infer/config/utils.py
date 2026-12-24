@@ -16,5 +16,5 @@ def get_int_config(config: Any, name: str, default: Any = None) -> int:
         raise ValueError(f"Config is missing required field {name!r}")
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         raise ValueError(f"Config field {name!r} must be an integer") from None

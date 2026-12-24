@@ -5,14 +5,14 @@ from torch import nn
 
 from smol_infer.config.engine_config import EngineConfig
 
+
 def validate_prefix(prefix: str) -> None:
     """Validate a dotted component path; the empty prefix identifies a root."""
     if not isinstance(prefix, str):
         raise TypeError("component prefix must be a string")
-    if prefix and any(
-        not part or part.strip() != part for part in prefix.split(".")
-    ):
+    if prefix and any(not part or part.strip() != part for part in prefix.split(".")):
         raise ValueError(f"invalid component prefix {prefix!r}")
+
 
 def join_prefix(parent: str, child: str) -> str:
     """Join a full parent prefix and a relative child path."""
@@ -21,7 +21,6 @@ def join_prefix(parent: str, child: str) -> str:
     )
     validate_prefix(prefix)
     return prefix
-
 
 
 class BaseComponent(nn.Module, ABC):
