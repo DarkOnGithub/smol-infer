@@ -12,6 +12,7 @@ from torch import Tensor
 from smol_infer.components.mixins.attention_mixin import AttentionMixin
 from smol_infer.device import upload
 from smol_infer.engine.cache.metadata import CacheMetadata
+from smol_infer.engine.cache.segments import SegmentedGraph
 from smol_infer.kernels import (
     PagedAttention,
     PagedAttentionSpec,
@@ -195,12 +196,17 @@ class CacheContext:
 
     ``decode_shape`` is set only for decode forwards to be recorded in a CUDA
     graph. All host-built inputs then live in tensors that ``reload`` overwrites.
+
+    ``recorder`` is set only while recording any other forward. Operations then
+    run between its graphs, and again on every replay with the context of that
+    forward. Results have ``recorder.capacity`` rows.
     """
 
     metadata: tuple[CacheMetadata, ...]
     layer_caches: Mapping[int, LayerCacheContext]
     executors: PagedExecutors
     decode_shape: DecodeShape | None = None
+    recorder: SegmentedGraph | None = None
     _shared: dict[Hashable, _GroupInputs] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -242,6 +248,14 @@ class CacheContext:
 
     def write_kv(self, layer: AttentionMixin, key: Tensor, value: Tensor) -> None:
         """First half of :meth:`attend`, for models that split the two."""
+        if self.recorder is None:
+            self._write_kv(layer, key, value)
+        else:
+            self.recorder.defer(
+                lambda context, *inputs: context._write_kv(layer, *inputs), key, value
+            )
+
+    def _write_kv(self, layer: AttentionMixin, key: Tensor, value: Tensor) -> None:
         cache = self.get_layer_cache(layer)
         group = cache.group_index
         key_cache = cache.tensors["key"]
@@ -255,6 +269,15 @@ class CacheContext:
         self, layer: AttentionMixin, query: Tensor, scale: float | None = None
     ) -> Tensor:
         """Second half of :meth:`attend`: read the cache through the kernel."""
+        if self.recorder is None:
+            return self._run_attention(layer, query, scale)
+        return self.recorder.run(
+            lambda context, query: context._run_attention(layer, query, scale), query
+        )
+
+    def _run_attention(
+        self, layer: AttentionMixin, query: Tensor, scale: float | None
+    ) -> Tensor:
         cache = self.get_layer_cache(layer)
         group = cache.group_index
         key_cache = cache.tensors["key"]
@@ -299,6 +322,22 @@ class CacheContext:
         storage as ``[slots, *shape]``. It must write every state to the row's
         write slot, never to its read slot, and returns ``[rows, ...]``.
         """
+        if self.recorder is None:
+            return self._run_recurrent(layer, step, *inputs, decode=decode)
+        return self.recorder.run(
+            lambda context, *inputs: context._run_recurrent(
+                layer, step, *inputs, decode=decode
+            ),
+            *inputs,
+        )
+
+    def _run_recurrent(
+        self,
+        layer: AttentionMixin,
+        step: RecurrentStep,
+        *inputs: Tensor,
+        decode: RecurrentDecode | None,
+    ) -> Tensor:
         cache = self.get_layer_cache(layer)
         group = cache.group_index
         tensors = tuple(cache.tensors.values())

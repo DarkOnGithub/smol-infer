@@ -11,10 +11,11 @@ from smol_infer.model.forward_context import ForwardContext
 class BaseModel(nn.Module, ABC):
     """Common contract for decoder models used by the inference engine."""
 
-    # Whether decode forwards may be recorded in a device graph. Replays skip all
+    # Whether forwards may be recorded in device graphs. Replays skip the model's
     # Python code, so a forward must not read tensors back to the host, branch on
-    # their values, or keep state outside its cache.
-    supports_decode_graphs: bool = True
+    # their values, or keep state outside its cache. Rows may be padding, so only
+    # cache operations may mix them.
+    supports_device_graphs: bool = True
 
     def __init__(self, *, config: EngineConfig, prefix: str) -> None:
         validate_prefix(prefix)

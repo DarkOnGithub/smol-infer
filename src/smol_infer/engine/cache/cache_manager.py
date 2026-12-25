@@ -25,6 +25,7 @@ from smol_infer.engine.cache.metadata import (
     RecurrentCacheGroupMetadata,
 )
 from smol_infer.engine.cache.request_cache import RequestCache
+from smol_infer.engine.cache.segments import SegmentedGraph
 from smol_infer.engine.cache.storage import LayoutHook, allocate_layer_tensors
 
 logger = logging.getLogger(__name__)
@@ -220,6 +221,7 @@ class CacheManager:
         self,
         metadata: Sequence[CacheMetadata],
         decode_shape: DecodeShape | None = None,
+        recorder: SegmentedGraph | None = None,
     ) -> CacheContext:
         """Bind reservations to model-facing per-layer cache tensors.
 
@@ -227,6 +229,7 @@ class CacheManager:
         the returned view through ``ForwardContext``. The model never needs the
         manager itself. ``decode_shape`` makes the context reloadable, which a
         recorded decode forward needs; see :meth:`CacheContext.reload`.
+        ``recorder`` records any other forward around its cache operations.
         """
         reservations = tuple(metadata)
         for reservation in reservations:
@@ -249,7 +252,7 @@ class CacheManager:
                     )
 
         return CacheContext(
-            reservations, self._layer_caches, self._executors, decode_shape
+            reservations, self._layer_caches, self._executors, decode_shape, recorder
         )
 
     def get_group_layers(self, group_index: int) -> tuple[AttentionMixin, ...]:

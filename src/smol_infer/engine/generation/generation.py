@@ -27,8 +27,8 @@ logger = logging.getLogger(__name__)
 class GenerationEngine:
     """Schedule text generation with one model forward in flight.
 
-    Decode forwards are recorded and replayed as device graphs if the device and
-    model support it. ``decode_graphs=False`` always runs the model's Python code,
+    Forwards are recorded and replayed as device graphs if the device and model
+    support it. ``device_graphs=False`` always runs the model's Python code,
     for example to profile single kernels or to save the graphs' memory.
     """
 
@@ -39,7 +39,7 @@ class GenerationEngine:
         config: SchedulerConfig,
         *,
         telemetry: Telemetry | None = None,
-        decode_graphs: bool = True,
+        device_graphs: bool = True,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
@@ -49,7 +49,7 @@ class GenerationEngine:
             model,
             cache_manager,
             record_timing=telemetry is not None,
-            decode_graphs=decode_graphs,
+            device_graphs=device_graphs,
         )
         self.telemetry = telemetry
         self._inflight: SubmittedForward | None = None

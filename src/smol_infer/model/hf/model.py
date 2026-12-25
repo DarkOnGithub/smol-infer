@@ -54,7 +54,7 @@ class TransformersModel(BaseModel):
         decoder.set_attn_implementation(ATTENTION_NAME)
         use_engine_kernels(decoder)
         # This RoPE type branches on the longest position in each forward.
-        self.supports_decode_graphs = not any(
+        self.supports_device_graphs = not any(
             "dynamic" in str(getattr(module, "rope_type", ""))
             for module in decoder.modules()
         )

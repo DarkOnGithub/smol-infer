@@ -12,6 +12,7 @@ from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
 from smol_infer.engine.generation.decode_graphs import DecodeGraphs
+from smol_infer.engine.generation.prefill_graphs import PrefillGraphs
 from smol_infer.engine.generation.request import BatchPlan, ForwardKind, RequestState
 from smol_infer.engine.generation.sampling import (
     sample_tokens,
@@ -68,19 +69,21 @@ class ModelRunner:
         cache_manager: CacheManager,
         *,
         record_timing: bool = False,
-        decode_graphs: bool = True,
+        device_graphs: bool = True,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
         self.device = next(model.parameters()).device
         self.record_timing = record_timing
-        self.decode_graphs = (
-            DecodeGraphs(model, cache_manager)
-            if decode_graphs
+        self.decode_graphs: DecodeGraphs | None = None
+        self.prefill_graphs: PrefillGraphs | None = None
+        if (
+            device_graphs
             and self.device.type == "cuda"
-            and model.supports_decode_graphs
-            else None
-        )
+            and model.supports_device_graphs
+        ):
+            self.decode_graphs = DecodeGraphs(model, cache_manager)
+            self.prefill_graphs = PrefillGraphs(model, cache_manager)
 
     @torch.inference_mode()
     def submit(self, plan: BatchPlan) -> SubmittedForward:
@@ -189,13 +192,17 @@ class ModelRunner:
         sample_rows: list[int],
     ) -> Tensor | None:
         """Run the model and return logits of ``sample_rows``, if there are any."""
-        hidden_states = self.model(
-            upload(token_ids, self.device),
-            upload(positions, self.device),
-            forward_context=ForwardContext(
-                cache=self.cache_manager.create_cache_context(metadata)
-            ),
-        )
+        hidden_states = None
+        if self.prefill_graphs is not None:
+            hidden_states = self.prefill_graphs.run(token_ids, positions, metadata)
+        if hidden_states is None:
+            hidden_states = self.model(
+                upload(token_ids, self.device),
+                upload(positions, self.device),
+                forward_context=ForwardContext(
+                    cache=self.cache_manager.create_cache_context(metadata)
+                ),
+            )
         if not sample_rows:
             return None
         rows = upload(sample_rows, self.device)
