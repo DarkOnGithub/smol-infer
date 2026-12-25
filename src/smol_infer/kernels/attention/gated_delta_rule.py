@@ -80,6 +80,51 @@ def gated_delta_rule(
     return (output, state) if output_final_state else output
 
 
+@register_kernel(
+    name="gated_delta_decode",
+    backends={"cpu", "cuda"},
+    variant="torch",
+)
+@profiled("gated_delta_decode.torch")
+def gated_delta_decode(
+    states: Tensor,
+    read_slots: Tensor,
+    write_slots: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    a: Tensor,
+    b: Tensor,
+    A_log: Tensor,
+    dt_bias: Tensor,
+) -> Tensor:
+    """Advance cached states by one token per row, as ``gated_delta_rule`` would.
+
+    ``states`` is ``[slots, heads, key_dim, value_dim]`` in float32. Each row
+    reads slot ``read_slots[row]`` and writes ``write_slots[row]``; the two sets
+    must not overlap, so that an abandoned forward leaves its input state intact.
+    ``q``, ``k``, and ``v`` are ``[rows, heads, dim]``, where ``q`` and ``k`` may
+    have fewer heads. ``a`` and ``b`` are ``[rows, heads]`` and give::
+
+        log_decay = -exp(A_log) * softplus(a + dt_bias)
+        beta = sigmoid(b)
+
+    Returns ``[rows, heads, value_dim]`` in the dtype of ``v``.
+    """
+    log_decay = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    output, state = gated_delta_rule(
+        q.unsqueeze(1),
+        k.unsqueeze(1),
+        v.unsqueeze(1),
+        log_decay.unsqueeze(1),
+        b.float().sigmoid().unsqueeze(1),
+        initial_state=states.index_select(0, read_slots),
+        output_final_state=True,
+    )
+    states.index_copy_(0, write_slots, state)
+    return output.squeeze(1)
+
+
 def _step(
     q: Tensor, k: Tensor, v: Tensor, log_decay: Tensor, beta: Tensor, state: Tensor
 ) -> tuple[Tensor, Tensor]:

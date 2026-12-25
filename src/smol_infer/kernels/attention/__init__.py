@@ -1,4 +1,10 @@
-from smol_infer.kernels.attention.gated_delta_rule import gated_delta_rule
+from smol_infer.kernels.attention.gated_delta_decode_triton import (
+    triton_gated_delta_decode,
+)
+from smol_infer.kernels.attention.gated_delta_rule import (
+    gated_delta_decode,
+    gated_delta_rule,
+)
 from smol_infer.kernels.attention.gated_delta_rule_fla import fla_gated_delta_rule
 from smol_infer.kernels.attention.paged_attention import (
     PagedAttention,
@@ -14,6 +20,8 @@ __all__ = [
     "PagedAttentionSpec",
     "fla_gated_delta_rule",
     "flashinfer_paged_attention",
+    "gated_delta_decode",
     "gated_delta_rule",
     "sdpa_paged_attention",
+    "triton_gated_delta_decode",
 ]

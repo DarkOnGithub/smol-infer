@@ -21,6 +21,7 @@ from smol_infer.kernels import (
 
 type States = tuple[Tensor, ...]
 type RecurrentStep = Callable[..., tuple[Tensor, States]]
+type RecurrentDecode = Callable[..., Tensor]
 # Requests in a decode forward, and the most blocks any of them may read.
 type DecodeShape = tuple[int, int]
 
@@ -104,21 +105,25 @@ class _PlannedAttention:
 class _RecurrentRows:
     """Requests that add equally many tokens, so they form a rectangular batch.
 
-    ``tokens`` holds their packed positions, or ``None`` if they are the whole
-    pack. ``slots`` has a row of slots to read and a row to write.
-    ``has_history`` is ``None`` when every row has a committed state.
+    Each adds ``length`` tokens. ``tokens`` holds their packed positions, or
+    ``None`` if they are the whole pack. ``slots`` has a row of slots to read and
+    a row to write. ``has_history`` is ``None`` when every row has a committed
+    state.
     """
 
     count: int
+    length: int
     tokens: Tensor | None
     slots: Tensor
     has_history: Tensor | None
 
+    def select(self, packed: Tensor) -> Tensor:
+        """Take these rows' tokens from a pack."""
+        return packed if self.tokens is None else packed.index_select(0, self.tokens)
+
     def batch(self, packed: Tensor) -> Tensor:
         """Turn ``[tokens, ...]`` into ``[rows, time, ...]``."""
-        if self.tokens is not None:
-            packed = packed.index_select(0, self.tokens)
-        return packed.unflatten(0, (self.count, -1))
+        return self.select(packed).unflatten(0, (self.count, self.length))
 
     def read(self, cache: Tensor) -> Tensor:
         """Copy the committed states, with zeros for requests that have none."""
@@ -166,6 +171,7 @@ class _RecurrentBatches:
             self.batches.append(
                 _RecurrentRows(
                     count=len(rows),
+                    length=length,
                     tokens=tokens,
                     slots=self._upload_slots([item for _, item in rows]),
                     has_history=None
@@ -272,7 +278,11 @@ class CacheContext:
         return planned.executor.run(query, key_cache, cache.tensors["value"])
 
     def run_recurrent(
-        self, layer: AttentionMixin, step: RecurrentStep, *inputs: Tensor
+        self,
+        layer: AttentionMixin,
+        step: RecurrentStep,
+        *inputs: Tensor,
+        decode: RecurrentDecode | None = None,
     ) -> Tensor:
         """Run ``step`` over each request's tokens, loading and storing its state.
 
@@ -282,6 +292,12 @@ class CacheContext:
         the layer declares them, zeroed for new requests, and are copies that
         ``step`` may modify. It is called once per distinct token count, so
         decoding requests share a call, as do equally long prompt chunks.
+
+        ``decode(states, read_slots, write_slots, *inputs)`` optionally replaces
+        ``step`` for requests that continue with a single token, to avoid copying
+        states. It gets the inputs as ``[rows, ...]`` and each state's whole
+        storage as ``[slots, *shape]``. It must write every state to the row's
+        write slot, never to its read slot, and returns ``[rows, ...]``.
         """
         cache = self.get_layer_cache(layer)
         group = cache.group_index
@@ -292,13 +308,21 @@ class CacheContext:
         ).batches
         output: Tensor | None = None
         for rows in batches:
-            result, states = step(
-                tuple(rows.read(tensor) for tensor in tensors),
-                *(rows.batch(packed) for packed in inputs),
-            )
-            for tensor, state in zip(tensors, states, strict=True):
-                scatter_paged(tensor, state, rows.slots[1])
-            result = result.flatten(0, 1)
+            if decode is not None and rows.length == 1 and rows.has_history is None:
+                result = decode(
+                    tuple(tensor.flatten(0, 1) for tensor in tensors),
+                    rows.slots[0],
+                    rows.slots[1],
+                    *(rows.select(packed) for packed in inputs),
+                )
+            else:
+                result, states = step(
+                    tuple(rows.read(tensor) for tensor in tensors),
+                    *(rows.batch(packed) for packed in inputs),
+                )
+                for tensor, state in zip(tensors, states, strict=True):
+                    scatter_paged(tensor, state, rows.slots[1])
+                result = result.flatten(0, 1)
             if rows.tokens is None:
                 return result
             if output is None:

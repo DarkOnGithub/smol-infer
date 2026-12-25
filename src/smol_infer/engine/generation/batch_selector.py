@@ -10,15 +10,15 @@ from smol_infer.engine.generation.request import RequestState, WorkItem
 class BatchSelector:
     """Choose which ready requests run in a round, and for how many tokens.
 
-    Applies token and batch limits, and rotates requests so each gets a turn.
-    Does not check whether the cache has blocks for the selected work.
+    Applies token and batch limits. Decoders rotate so each gets a turn, while
+    prompts run in arrival order. Does not check whether the cache has blocks for
+    the selected work.
     """
 
     def __init__(self, cache_manager: CacheManager, config: SchedulerConfig) -> None:
         self.cache_manager = cache_manager
         self.config = config
         self._last_decode: str | None = None
-        self._last_prefill: str | None = None
         # Consulted only when a round cannot hold both decode and prefill.
         self._prefill_turn = True
 
@@ -113,16 +113,19 @@ class BatchSelector:
     ) -> list[WorkItem]:
         if not states:
             return []
-        rotated = self._rotate(states, self._last_for(states))
+        if states[0].is_prefilling:
+            # A partial prompt yields no token, so finish it before starting others.
+            ordered = sorted(states, key=lambda state: state._sequence)
+        else:
+            ordered = self._rotate(states, self._last_decode)
         work: list[WorkItem] = []
-        for state in rotated:
+        for state in ordered:
             if token_budget == 0 or len(work) == request_budget:
                 break
             is_prefill = state.is_prefilling
             if is_prefill:
                 count = self._prefill_count(state, token_budget)
                 sample = state.cache.cached_seq_len + count == state.prefill_length
-                self._last_prefill = state.request_id
             else:
                 count = 1
                 sample = True
@@ -160,11 +163,6 @@ class BatchSelector:
         if end < state.prefill_length and aligned > cursor:
             end = aligned
         return end - cursor
-
-    def _last_for(self, states: Sequence[RequestState]) -> str | None:
-        if states[0].is_prefilling:
-            return self._last_prefill
-        return self._last_decode
 
     @staticmethod
     def _rotate(
