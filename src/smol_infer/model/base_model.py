@@ -6,6 +6,7 @@ from smol_infer.components.base_component import validate_prefix
 from smol_infer.components.mixins.attention_mixin import AttentionMixin
 from smol_infer.config.engine_config import EngineConfig
 from smol_infer.model.forward_context import ForwardContext
+from smol_infer.model.gguf import GGUFFile, GGUFSource
 
 
 class BaseModel(nn.Module, ABC):
@@ -27,6 +28,14 @@ class BaseModel(nn.Module, ABC):
     def cache_layers(self) -> list[AttentionMixin]:
         """Return the layers a ``CacheManager`` must allocate storage for."""
         return [layer for layer in self.modules() if isinstance(layer, AttentionMixin)]
+
+    def gguf_sources(self, file: GGUFFile) -> dict[str, GGUFSource]:
+        """Return where each parameter comes from in a GGUF file.
+
+        Raises:
+            ValueError: If the file does not hold this architecture.
+        """
+        raise ValueError(f"{type(self).__name__} cannot load GGUF files")
 
     @abstractmethod
     def forward(
