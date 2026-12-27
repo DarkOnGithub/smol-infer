@@ -23,8 +23,8 @@ from smol_infer.kernels import (
 type States = tuple[Tensor, ...]
 type RecurrentStep = Callable[..., tuple[Tensor, States]]
 type RecurrentDecode = Callable[..., Tensor]
-# Requests in a decode forward, and the most blocks any of them may read.
-type DecodeShape = tuple[int, int]
+# Requests in a decode forward, tokens each adds, and the most blocks any may read.
+type DecodeShape = tuple[int, int, int]
 
 
 @dataclass(frozen=True, slots=True)

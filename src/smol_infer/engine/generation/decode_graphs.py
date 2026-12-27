@@ -33,7 +33,7 @@ class _DecodeGraph:
 
 
 def _decode_shape(metadata: Sequence[CacheMetadata]) -> DecodeShape:
-    """Return the batch size and a rounded-up block count per request.
+    """Return the batch size, tokens per request, and a rounded-up block count.
 
     Doubling keeps the number of recordings logarithmic in sequence length.
     """
@@ -49,7 +49,7 @@ def _decode_shape(metadata: Sequence[CacheMetadata]) -> DecodeShape:
     blocks = MIN_BLOCKS
     while blocks < most_blocks:
         blocks *= 2
-    return len(metadata), blocks
+    return len(metadata), metadata[0].num_new_tokens, blocks
 
 
 class DecodeGraphs:

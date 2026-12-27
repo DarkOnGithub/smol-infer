@@ -58,11 +58,13 @@ class PagedAttention(ABC):
         """
 
     @abstractmethod
-    def fixed_decode(self, batch_size: int, max_blocks: int) -> PagedAttention:
+    def fixed_decode(
+        self, batch_size: int, query_len: int, max_blocks: int
+    ) -> PagedAttention:
         """Return an executor whose ``run`` can be recorded in a device graph.
 
-        It only plans one query for each of ``batch_size`` requests, reading at
-        most ``max_blocks`` blocks each. Plans overwrite the same device tensors,
-        so a graph recorded after one plan replays correctly after another. It
-        may share scratch memory with this executor.
+        It only plans ``query_len`` queries for each of ``batch_size`` requests,
+        reading at most ``max_blocks`` blocks each. Plans overwrite the same device
+        tensors, so a graph recorded after one plan replays correctly after
+        another. It may share scratch memory with this executor.
         """

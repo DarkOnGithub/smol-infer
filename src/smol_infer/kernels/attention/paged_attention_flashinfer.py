@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import copy
 from itertools import accumulate, chain
 
 import torch
@@ -16,6 +17,8 @@ from smol_infer.telemetry import profiled
 
 # FlashInfer's recommended size for merging split key/value chunks.
 _WORKSPACE_BYTES = 128 * 1024 * 1024
+# Plans of a few tokens per request are small. FlashInfer raises if one is not.
+_FIXED_PLAN_BYTES = 1024 * 1024
 
 
 def _page_layout(
@@ -43,34 +46,34 @@ def _page_layout(
     )
 
 
-class _FlashInferFixedDecode(PagedAttention):
-    """Decode with a layout kept in fixed buffers, as CUDA graphs require.
+class FlashInferPagedAttention(PagedAttention):
+    """Read cache blocks in place through FlashInfer's planned kernels.
 
-    Each one adds an 8 MiB device buffer for its plan.
+    Each executor owns a 128 MiB device workspace, so share one across layers.
+    Those returned by :meth:`fixed_decode` borrow it. The first forward for a new
+    spec compiles a kernel, which FlashInfer caches on disk.
+
+    Decoding uses the prefill kernels too, which are as fast for single queries.
+    FlashInfer's decode wrapper stages each plan in one host buffer without waiting
+    for its last copy. Planning again while the device is busy, as consecutive
+    drafts do, then corrupts the earlier plan and can hang the device.
     """
 
-    def __init__(
-        self,
-        spec: PagedAttentionSpec,
-        workspace: Tensor,
-        batch_size: int,
-        max_blocks: int,
-    ) -> None:
+    def __init__(self, spec: PagedAttentionSpec) -> None:
+        # Importing FlashInfer takes seconds; only pay for it when it is used.
         import flashinfer
 
         self.spec = spec
-        self._workspace = workspace
-
-        def buffer(size: int) -> Tensor:
-            return torch.empty(size, dtype=torch.int32, device=spec.device)
-
-        self._wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
-            workspace,
-            "NHD",
-            use_cuda_graph=True,
-            paged_kv_indptr_buffer=buffer(batch_size + 1),
-            paged_kv_indices_buffer=buffer(batch_size * max_blocks),
-            paged_kv_last_page_len_buffer=buffer(batch_size),
+        self._workspace = torch.empty(
+            _WORKSPACE_BYTES, dtype=torch.uint8, device=spec.device
+        )
+        # Every plan is used before the next one is copied, in stream order, so
+        # recorded executors can share this instead of allocating 8 MiB each.
+        self._fixed_plans = torch.empty(
+            _FIXED_PLAN_BYTES, dtype=torch.uint8, device=spec.device
+        )
+        self._wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._workspace, "NHD"
         )
 
     @profiled("paged_attention.flashinfer.plan")
@@ -82,73 +85,8 @@ class _FlashInferFixedDecode(PagedAttention):
     ) -> None:
         spec = self.spec
         self._wrapper.plan(
-            *_page_layout(spec, block_tables, seq_lens),
-            spec.num_heads,
-            spec.num_kv_heads,
-            spec.head_dim,
-            spec.block_size,
-            q_data_type=spec.dtype,
-            kv_data_type=spec.dtype,
-            sm_scale=spec.scale,
-        )
-
-    @profiled("paged_attention.flashinfer.run")
-    def run(self, query: Tensor, key_cache: Tensor, value_cache: Tensor) -> Tensor:
-        return self._wrapper.run(query.contiguous(), (key_cache, value_cache))
-
-    def fixed_decode(self, batch_size: int, max_blocks: int) -> PagedAttention:
-        return _FlashInferFixedDecode(
-            self.spec, self._workspace, batch_size, max_blocks
-        )
-
-
-class FlashInferPagedAttention(PagedAttention):
-    """Read cache blocks in place through FlashInfer's planned kernels.
-
-    Each executor owns a 128 MiB device workspace, so share one across layers.
-    The first decode and first prefill for a new spec compile a kernel, which
-    FlashInfer caches on disk.
-    """
-
-    def __init__(self, spec: PagedAttentionSpec) -> None:
-        # Importing FlashInfer takes seconds; only pay for it when it is used.
-        import flashinfer
-
-        self.spec = spec
-        workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=spec.device)
-        self._workspace = workspace
-        # Only one of them is planned at a time, so they can share a workspace.
-        self._decode = flashinfer.BatchDecodeWithPagedKVCacheWrapper(workspace, "NHD")
-        self._prefill = flashinfer.BatchPrefillWithPagedKVCacheWrapper(workspace, "NHD")
-        self._planned = self._decode
-
-    @profiled("paged_attention.flashinfer.plan")
-    def plan(
-        self,
-        block_tables: Sequence[Sequence[int]],
-        seq_lens: Sequence[int],
-        query_lens: Sequence[int],
-    ) -> None:
-        spec = self.spec
-        layout = _page_layout(spec, block_tables, seq_lens)
-
-        if all(query_len == 1 for query_len in query_lens):
-            self._planned = self._decode
-            self._decode.plan(
-                *layout,
-                spec.num_heads,
-                spec.num_kv_heads,
-                spec.head_dim,
-                spec.block_size,
-                q_data_type=spec.dtype,
-                kv_data_type=spec.dtype,
-                sm_scale=spec.scale,
-            )
-            return
-        self._planned = self._prefill
-        self._prefill.plan(
             torch.tensor([0, *accumulate(query_lens)], dtype=torch.int32),
-            *layout,
+            *_page_layout(spec, block_tables, seq_lens),
             spec.num_heads,
             spec.num_kv_heads,
             spec.head_dim,
@@ -162,12 +100,28 @@ class FlashInferPagedAttention(PagedAttention):
     @profiled("paged_attention.flashinfer.run")
     def run(self, query: Tensor, key_cache: Tensor, value_cache: Tensor) -> Tensor:
         # The kernels assume a dense layout; Hugging Face models pass transposes.
-        return self._planned.run(query.contiguous(), (key_cache, value_cache))
+        return self._wrapper.run(query.contiguous(), (key_cache, value_cache))
 
-    def fixed_decode(self, batch_size: int, max_blocks: int) -> PagedAttention:
-        return _FlashInferFixedDecode(
-            self.spec, self._workspace, batch_size, max_blocks
+    def fixed_decode(
+        self, batch_size: int, query_len: int, max_blocks: int
+    ) -> PagedAttention:
+        import flashinfer
+
+        def buffer(size: int) -> Tensor:
+            return torch.empty(size, dtype=torch.int32, device=self.spec.device)
+
+        fixed = copy(self)
+        fixed._wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._workspace,
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=buffer(batch_size + 1),
+            paged_kv_indptr_buf=buffer(batch_size + 1),
+            paged_kv_indices_buf=buffer(batch_size * max_blocks),
+            paged_kv_last_page_len_buf=buffer(batch_size),
         )
+        fixed._wrapper.reset_workspace_buffer(self._workspace, self._fixed_plans)
+        return fixed
 
 
 @register_kernel(

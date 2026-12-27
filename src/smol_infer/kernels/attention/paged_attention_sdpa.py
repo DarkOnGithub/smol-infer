@@ -17,10 +17,16 @@ from smol_infer.telemetry import profiled
 
 
 class _SDPADecode(PagedAttention):
-    """Attend one query per request over histories padded to ``max_blocks``."""
+    """Attend ``query_len`` queries per request over padded histories.
 
-    def __init__(self, spec: PagedAttentionSpec, max_blocks: int) -> None:
+    Every history is padded to ``max_blocks``.
+    """
+
+    def __init__(
+        self, spec: PagedAttentionSpec, query_len: int, max_blocks: int
+    ) -> None:
         self.spec = spec
+        self.query_len = query_len
         self.max_blocks = max_blocks
         self._block_tables: Tensor | None = None
         self._lengths: Tensor | None = None
@@ -40,7 +46,11 @@ class _SDPADecode(PagedAttention):
         self._block_tables = upload(tables, device, out=self._block_tables)
         self._lengths = upload(seq_lens, device, out=self._lengths)
         positions = torch.arange(size * self.spec.block_size, device=device)
-        mask = (positions < self._lengths[:, None])[:, None, None, :]
+        # Each query sees the history up to and including its own token.
+        visible = self._lengths[:, None] - torch.arange(
+            self.query_len - 1, -1, -1, device=device
+        )
+        mask = (positions < visible[..., None])[:, None]
         self._mask = mask if self._mask is None else self._mask.copy_(mask)
 
     @profiled("paged_attention.sdpa.run")
@@ -54,17 +64,20 @@ class _SDPADecode(PagedAttention):
             )
             for cache in (key_cache, value_cache)
         )
-        return F.scaled_dot_product_attention(
-            query.unsqueeze(2),
+        attended = F.scaled_dot_product_attention(
+            query.unflatten(0, (-1, self.query_len)).transpose(1, 2),
             keys.transpose(1, 2),
             values.transpose(1, 2),
             attn_mask=self._mask,
             scale=self.spec.scale,
             enable_gqa=self.spec.num_heads != self.spec.num_kv_heads,
-        ).squeeze(2)
+        )
+        return attended.transpose(1, 2).flatten(0, 1)
 
-    def fixed_decode(self, batch_size: int, max_blocks: int) -> PagedAttention:
-        return _SDPADecode(self.spec, max_blocks)
+    def fixed_decode(
+        self, batch_size: int, query_len: int, max_blocks: int
+    ) -> PagedAttention:
+        return _SDPADecode(self.spec, query_len, max_blocks)
 
 
 class SDPAPagedAttention(PagedAttention):
@@ -92,7 +105,7 @@ class SDPAPagedAttention(PagedAttention):
         if len(query_lens) > 1 and all(length == 1 for length in query_lens):
             block_size = self.spec.block_size
             max_blocks = (max(seq_lens) + block_size - 1) // block_size
-            self._decode = _SDPADecode(self.spec, max_blocks)
+            self._decode = _SDPADecode(self.spec, 1, max_blocks)
             self._decode.plan(block_tables, seq_lens, query_lens)
             return
         self._query_lens = list(query_lens)
@@ -107,8 +120,10 @@ class SDPAPagedAttention(PagedAttention):
                 mask = positions <= positions[seq_len - query_len :, None]
             self._requests.append((seq_len, upload(blocks, device), mask, is_causal))
 
-    def fixed_decode(self, batch_size: int, max_blocks: int) -> PagedAttention:
-        return _SDPADecode(self.spec, max_blocks)
+    def fixed_decode(
+        self, batch_size: int, query_len: int, max_blocks: int
+    ) -> PagedAttention:
+        return _SDPADecode(self.spec, query_len, max_blocks)
 
     @profiled("paged_attention.sdpa.run")
     def run(self, query: Tensor, key_cache: Tensor, value_cache: Tensor) -> Tensor:
