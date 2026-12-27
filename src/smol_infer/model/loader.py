@@ -27,6 +27,7 @@ def load_model(
     implementation: Implementation = "auto",
     gguf: str | Path | None = None,
     quantized_linear: str | None = None,
+    mtp: bool = False,
 ) -> BaseModel:
     """Load a Hugging Face checkpoint, from the hub or a local path.
 
@@ -40,56 +41,49 @@ def load_model(
     can translate from GGUF, if they only need ordinary linear and embedding layers.
     ``quantized_linear`` names the kernel variant that multiplies them. On CUDA,
     ``triton_int8`` speeds up long prompts by rounding activations to int8.
+
+    ``mtp`` also loads the multi-token prediction head, for :class:`MTPDrafter`.
+    Only native models support it, and many GGUF files leave it out.
     """
     config = AutoConfig.from_pretrained(model_id)
     native = implementation == "native" or (
         implementation == "auto" and is_registered(config)
     )
+    if native:
+        model = _build_empty(config, mtp)
+        if gguf is None:
+            return _load_native(model, model_id, torch.device(device), dtype)
+        file = GGUFFile(find_gguf(gguf))
+        sources = model.gguf_sources(file)
+        load_gguf_weights(
+            model, file, sources, torch.device(device), dtype, quantized_linear
+        )
+        return model.eval()
+    if mtp:
+        raise ValueError("MTP heads need a native model")
     if gguf is not None:
         file = GGUFFile(find_gguf(gguf))
-        load = _load_gguf if native else _load_transformers_gguf
-        return load(file, config, torch.device(device), dtype, quantized_linear)
-    if native:
-        return _load_native(model_id, config, torch.device(device), dtype)
+        hf_model = load_hf_gguf(
+            config, file, torch.device(device), dtype, quantized_linear
+        )
+        return TransformersModel(hf_model)
     model_type = getattr(transformers, config.architectures[0])
     model = model_type.from_pretrained(model_id, dtype=dtype).to(device)
     return TransformersModel(model)
 
 
-def _build_empty(config: PreTrainedConfig) -> BaseModel:
+def _build_empty(config: PreTrainedConfig, mtp: bool) -> BaseModel:
     info = resolve_model(config)
     with torch.device("meta"):
-        return info.model_type(config=EngineConfig(config), prefix="")
-
-
-def _load_gguf(
-    file: GGUFFile,
-    config: PreTrainedConfig,
-    device: torch.device,
-    dtype: torch.dtype,
-    quantized_linear: str | None,
-) -> BaseModel:
-    model = _build_empty(config)
-    sources = model.gguf_sources(file)
-    load_gguf_weights(model, file, sources, device, dtype, quantized_linear)
-    return model.eval()
-
-
-def _load_transformers_gguf(
-    file: GGUFFile,
-    config: PreTrainedConfig,
-    device: torch.device,
-    dtype: torch.dtype,
-    quantized_linear: str | None,
-) -> BaseModel:
-    model = load_hf_gguf(config, file, device, dtype, quantized_linear)
-    return TransformersModel(model)
+        model = info.model_type(config=EngineConfig(config), prefix="")
+        if mtp:
+            model.add_mtp()
+    return model
 
 
 def _load_native(
-    model_id: str, config: PreTrainedConfig, device: torch.device, dtype: torch.dtype
+    model: BaseModel, model_id: str, device: torch.device, dtype: torch.dtype
 ) -> BaseModel:
-    model = _build_empty(config)
     path = Path(model_id)
     if not path.is_dir():
         path = Path(snapshot_download(model_id, allow_patterns="*.safetensors"))

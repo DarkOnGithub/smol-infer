@@ -24,10 +24,37 @@ class BaseModel(nn.Module, ABC):
         super().__init__()
         self.prefix = prefix
         self.model_config = config.model_config
+        # The multi-token prediction head, if it was loaded. Its attention layers
+        # use the same cache as the model's. Has a ``hidden_size``.
+        self.mtp: nn.Module | None = None
 
     def cache_layers(self) -> list[AttentionMixin]:
         """Return the layers a ``CacheManager`` must allocate storage for."""
         return [layer for layer in self.modules() if isinstance(layer, AttentionMixin)]
+
+    def add_mtp(self) -> None:
+        """Create the checkpoint's ``mtp`` head, before weights are loaded.
+
+        Raises:
+            ValueError: If the model or its checkpoint has none.
+        """
+        raise ValueError(f"{type(self).__name__} has no MTP head")
+
+    def forward_mtp(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        previous_hidden: Tensor,
+        *,
+        forward_context: ForwardContext,
+    ) -> Tensor:
+        """Return the head's ``[tokens, hidden]`` states for packed tokens.
+
+        ``previous_hidden`` holds the state of the token before each input, from
+        ``forward`` or from this method. The logits of a result predict the token
+        after its input.
+        """
+        raise NotImplementedError
 
     def gguf_sources(self, file: GGUFFile) -> dict[str, GGUFSource]:
         """Return where each parameter comes from in a GGUF file.
