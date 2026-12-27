@@ -5,6 +5,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from smol_infer.components.base_component import BaseComponent
+from smol_infer.components.gated_delta import GatedDeltaMixer
 from smol_infer.components.mixins.attention_mixin import (
     AttentionMixin,
     CacheRetention,
@@ -15,8 +16,7 @@ from smol_infer.components.registry import register_component, use_component
 from smol_infer.components.rotary import Rotary, apply_rotary
 from smol_infer.config.engine_config import EngineConfig
 from smol_infer.config.utils import get_config_value, get_int_config
-from smol_infer.engine.cache.context import CacheContext, States
-from smol_infer.kernels import use_kernel
+from smol_infer.engine.cache.context import CacheContext
 
 
 @register_component("qwen35_gated_delta_net")
@@ -43,11 +43,13 @@ class Qwen35GatedDeltaNet(BaseComponent, AttentionMixin):
         if conv_kernel_dim <= 0:
             raise ValueError("linear_conv_kernel_dim must be positive")
 
-        self.num_key_heads = num_key_heads
-        self.num_value_heads = num_value_heads
-        self.key_head_dim = key_head_dim
-        self.value_head_dim = value_head_dim
-        self.conv_kernel_dim = conv_kernel_dim
+        self._mixer = GatedDeltaMixer(
+            self,
+            num_key_heads=num_key_heads,
+            key_head_dim=key_head_dim,
+            num_value_heads=num_value_heads,
+            value_head_dim=value_head_dim,
+        )
         qkv_size = 2 * num_key_heads * key_head_dim + num_value_heads * value_head_dim
         self.in_proj_qkv = nn.Linear(hidden_size, qkv_size, bias=False)
         self.in_proj_z = nn.Linear(
@@ -77,101 +79,21 @@ class Qwen35GatedDeltaNet(BaseComponent, AttentionMixin):
         )
 
     def get_cache_specs(self) -> CacheSpec:
-        return CacheSpec(
-            tensors=(
-                TensorSpec(
-                    "conv_state",
-                    (self.in_proj_qkv.out_features, self.conv_kernel_dim - 1),
-                    # Projections may be quantized, but the convolution never is.
-                    self.conv1d.weight.dtype,
-                ),
-                TensorSpec(
-                    "recurrent_state",
-                    (self.num_value_heads, self.key_head_dim, self.value_head_dim),
-                    torch.float32,
-                ),
-            ),
-            retention=CacheRetention.RECURRENT,
-        )
+        return self._mixer.get_cache_specs()
 
     def forward(
         self, hidden_states: Tensor, rotary: Rotary, cache: CacheContext
     ) -> Tensor:
         del rotary  # Order comes from the recurrence.
-        recurrent = cache.run_recurrent(
+        recurrent = self._mixer.run(
+            cache,
             self,
-            self._scan,
             self.in_proj_qkv(hidden_states),
             self.in_proj_a(hidden_states),
             self.in_proj_b(hidden_states),
-            decode=self._decode,
         )
         gate = self.in_proj_z(hidden_states).view_as(recurrent)
         return self.out_proj(self.norm(recurrent, gate).flatten(-2))
-
-    def _split_heads(self, qkv: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        key_size = self.num_key_heads * self.key_head_dim
-        value_size = self.num_value_heads * self.value_head_dim
-        q, k, v = qkv.split((key_size, key_size, value_size), dim=-1)
-        return (
-            q.unflatten(-1, (self.num_key_heads, self.key_head_dim)),
-            k.unflatten(-1, (self.num_key_heads, self.key_head_dim)),
-            v.unflatten(-1, (self.num_value_heads, self.value_head_dim)),
-        )
-
-    def _decode(
-        self,
-        states: States,
-        read_slots: Tensor,
-        write_slots: Tensor,
-        qkv: Tensor,
-        a: Tensor,
-        b: Tensor,
-    ) -> Tensor:
-        """Mix one ``[rows, ...]`` token into each row's cached states."""
-        conv_states, recurrent_states = states
-        conv_input = torch.cat(
-            (conv_states.index_select(0, read_slots), qkv.unsqueeze(-1)), dim=-1
-        )
-        conv_states.index_copy_(0, write_slots, conv_input[..., 1:])
-        q, k, v = self._split_heads(F.silu(self.conv1d(conv_input).squeeze(-1)))
-        decode = use_kernel("gated_delta_decode", v.device.type, dtype=v.dtype)
-        return decode(
-            recurrent_states,
-            read_slots,
-            write_slots,
-            q,
-            k,
-            v,
-            a,
-            b,
-            self.A_log,
-            self.dt_bias,
-        )
-
-    def _scan(
-        self, states: States, qkv: Tensor, a: Tensor, b: Tensor
-    ) -> tuple[Tensor, States]:
-        """Mix ``[rows, time, ...]`` inputs over time, continuing from ``states``."""
-        conv_state, recurrent_state = states
-        conv_input = torch.cat((conv_state, qkv.transpose(1, 2)), dim=-1)
-        q, k, v = self._split_heads(F.silu(self.conv1d(conv_input).transpose(1, 2)))
-        a = a.float() + self.dt_bias.float()
-        log_decay = -self.A_log.float().exp() * F.softplus(a)
-        beta = b.float().sigmoid()
-
-        delta_rule = use_kernel("gated_delta_rule", v.device.type, dtype=v.dtype)
-        output, recurrent_state = delta_rule(
-            q,
-            k,
-            v,
-            log_decay,
-            beta,
-            initial_state=recurrent_state,
-            output_final_state=True,
-        )
-        # The next chunk's convolution starts with this chunk's last inputs.
-        return output, (conv_input[..., qkv.shape[1] :], recurrent_state)
 
 
 @register_component("qwen35_dense_mlp")
