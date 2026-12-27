@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 type CacheOperation = Callable[..., Tensor | None]
 
 
-def _borrow(tensor: Tensor) -> Tensor:
+def borrow(tensor: Tensor) -> Tensor:
     """Alias graph pool memory without keeping it allocated.
 
     Later segments can then reuse it, which is safe because replays run in
@@ -108,13 +108,13 @@ class SegmentedGraph:
         segment = self._segments[-1]
         self._result = segment.run_operations(self._context, self._num_tokens)
         segment.operations = [
-            (operation, tuple(map(_borrow, inputs)))
+            (operation, tuple(map(borrow, inputs)))
             for operation, inputs in segment.operations
         ]
         self._begin()
         # Allocated while capturing, so that it comes from the graph pool.
         output = self._result.new_empty((self.capacity, *self._result.shape[1:]))
-        segment.output = _borrow(output)
+        segment.output = borrow(output)
         return output
 
     def _begin(self) -> None:

@@ -15,9 +15,15 @@ class BatchSelector:
     the selected work.
     """
 
-    def __init__(self, cache_manager: CacheManager, config: SchedulerConfig) -> None:
+    def __init__(
+        self, cache_manager: CacheManager, config: SchedulerConfig, num_drafts: int = 0
+    ) -> None:
         self.cache_manager = cache_manager
         self.config = config
+        # Decoders process their newest token and ``num_drafts`` guesses.
+        self._decode_tokens = 1 + num_drafts
+        # Verifying drafts needs a forward of its own.
+        self.is_split = config.execution_mode == "split" or num_drafts > 0
         self._last_decode: str | None = None
         # Consulted only when a round cannot hold both decode and prefill.
         self._prefill_turn = True
@@ -35,9 +41,9 @@ class BatchSelector:
                 prefills = []
             self._prefill_turn = not self._prefill_turn
 
-        if self.config.execution_mode == "mixed":
-            return self._select_mixed(decoders, prefills, prefill_limit)
-        return self._select_split(decoders, prefills, prefill_limit)
+        if self.is_split:
+            return self._select_split(decoders, prefills, prefill_limit)
+        return self._select_mixed(decoders, prefills, prefill_limit)
 
     def select_alone(
         self, state: RequestState, *, decode_ready: bool
@@ -58,9 +64,9 @@ class BatchSelector:
     def _round_fits_both(self) -> bool:
         """Whether one round has room for a decode token and a prefill token."""
         config = self.config
-        if config.execution_mode == "split":
+        if self.is_split:
             # Each class has its own forward, so only the round budget is shared.
-            return config.max_round_tokens > 1
+            return config.max_round_tokens > self._decode_tokens
         return (
             min(
                 config.max_round_tokens,
@@ -100,8 +106,9 @@ class BatchSelector:
         decode_work = self._select(
             decoders, min(round_budget - reserved, forward_budget), slots
         )
+        decode_tokens = sum(item.token_count for item in decode_work)
         prefill_budget = min(
-            round_budget - len(decode_work), forward_budget, prefill_limit
+            round_budget - decode_tokens, forward_budget, prefill_limit
         )
         return decode_work + self._select(prefills, prefill_budget, slots)
 
@@ -127,7 +134,9 @@ class BatchSelector:
                 count = self._prefill_count(state, token_budget)
                 sample = state.cache.cached_seq_len + count == state.prefill_length
             else:
-                count = 1
+                count = self._decode_tokens
+                if count > token_budget:
+                    break
                 sample = True
                 self._last_decode = state.request_id
             work.append(WorkItem(state, count, sample, is_prefill))

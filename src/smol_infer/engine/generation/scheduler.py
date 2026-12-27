@@ -27,7 +27,12 @@ class Scheduler:
     evicted and later recomputed. The oldest active request is never evicted.
     """
 
-    def __init__(self, cache_manager: CacheManager, config: SchedulerConfig) -> None:
+    def __init__(
+        self,
+        cache_manager: CacheManager,
+        config: SchedulerConfig,
+        num_drafts: int = 0,
+    ) -> None:
         self.cache_manager = cache_manager
         self.config = config
         # Waiting and active requests, plus cancelled ones still in a forward.
@@ -39,7 +44,7 @@ class Scheduler:
         # release, or until a prompt block that one of them may share is ready.
         self._unfit_until = 1
         self._active: dict[str, RequestState] = {}
-        self._selector = BatchSelector(cache_manager, config)
+        self._selector = BatchSelector(cache_manager, config, num_drafts)
 
     @property
     def committed_blocks(self) -> tuple[int, ...]:
@@ -137,6 +142,7 @@ class Scheduler:
         del self.states[state.request_id]
 
     def _release_cache(self, state: RequestState) -> None:
+        state.draft = None
         self.cache_manager.release(state.cache)
         state.cache = None
         del self._active[state.request_id]
@@ -182,7 +188,7 @@ class Scheduler:
                 self._selector.select_alone(oldest, decode_ready=bool(ready_decode))
             )
 
-        if self.config.execution_mode == "mixed":
+        if not self._selector.is_split:
             return (BatchPlan(self._kind(work), tuple(work)),)
         # Decode runs first, so prefill cannot delay its tokens.
         decode_work = tuple(item for item in work if not item.is_prefill)
@@ -194,21 +200,26 @@ class Scheduler:
             plans.append(BatchPlan(ForwardKind.PREFILL, prefill_work))
         return tuple(plans)
 
-    def commit(self, item: WorkItem) -> None:
-        """Record that ``item`` ran successfully, publishing its finished blocks."""
+    def commit(self, item: WorkItem, num_tokens: int | None = None) -> None:
+        """Record that ``item`` ran successfully, publishing its finished blocks.
+
+        ``num_tokens`` is how many of its tokens to keep, by default all.
+        """
         cache = item.state.cache
+        if num_tokens is None:
+            num_tokens = item.token_count
         if not self.cache_manager.prefix_caching:
-            cache.advance(item.token_count)
+            cache.advance(num_tokens)
             return
         block_size = self.cache_manager.config.block_size
         first_new_block = cache.cached_seq_len // block_size
-        seq_len = cache.cached_seq_len + item.token_count
+        seq_len = cache.cached_seq_len + num_tokens
         item.state.hash_blocks(seq_len, block_size)
         # One state per decoded block would crowd out those of prompts, which are
         # likelier to be repeated.
         self.cache_manager.commit(
             cache,
-            item.token_count,
+            num_tokens,
             item.state.block_hashes,
             keep_state=item.is_prefill,
         )

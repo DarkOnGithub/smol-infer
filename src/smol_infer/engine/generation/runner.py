@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
+from itertools import takewhile
 from time import perf_counter
 
 import torch
@@ -11,7 +14,12 @@ from torch import Tensor
 from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
-from smol_infer.engine.generation.decode_graphs import DecodeGraphs
+from smol_infer.engine.generation.decode_graphs import DecodeGraphs, DecodeRun
+from smol_infer.engine.generation.drafting import (
+    MTPDrafter,
+    can_record,
+    decode_forward,
+)
 from smol_infer.engine.generation.prefill_graphs import PrefillGraphs
 from smol_infer.engine.generation.request import BatchPlan, ForwardKind, RequestState
 from smol_infer.engine.generation.sampling import (
@@ -45,6 +53,26 @@ class SubmittedForward:
     # Set only when the engine records telemetry.
     execution_timer: Timer | None = None
     cache_record: CacheRecord | None = None
+    # Drafts per request that this forward verifies.
+    num_drafts: int = 0
+    decode_run: DecodeRun | None = None
+
+    def new_tokens(self) -> dict[str, list[int]]:
+        """Return each sampled request's new tokens. Requires completion.
+
+        A draft is right if the model samples the same token in its place. The
+        model's own token replaces the first wrong draft, or follows the last.
+        """
+        if self.sample_buffer is None:
+            return {}
+        # Each row holds a request's drafts, then the model's tokens.
+        rows = self.sample_buffer.view(len(self.sample_request_ids), -1).tolist()
+        tokens: dict[str, list[int]] = {}
+        for request_id, row in zip(self.sample_request_ids, rows):
+            drafts, sampled = row[: self.num_drafts], row[self.num_drafts :]
+            agreed = takewhile(lambda pair: pair[0] == pair[1], zip(drafts, sampled))
+            tokens[request_id] = sampled[: 1 + sum(1 for _ in agreed)]
+        return tokens
 
     def poll_completion(self, wait: bool) -> bool:
         """Whether device work is done, blocking until it is if ``wait``."""
@@ -70,20 +98,20 @@ class ModelRunner:
         *,
         record_timing: bool = False,
         device_graphs: bool = True,
+        drafter: MTPDrafter | None = None,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
         self.device = next(model.parameters()).device
         self.record_timing = record_timing
-        self.decode_graphs: DecodeGraphs | None = None
-        self.prefill_graphs: PrefillGraphs | None = None
-        if (
-            device_graphs
-            and self.device.type == "cuda"
-            and model.supports_device_graphs
-        ):
-            self.decode_graphs = DecodeGraphs(model, cache_manager)
-            self.prefill_graphs = PrefillGraphs(model, cache_manager)
+        record = can_record(model, device_graphs)
+        self.decode_graphs = DecodeGraphs(
+            partial(decode_forward, model), cache_manager, record=record
+        )
+        self.prefill_graphs = PrefillGraphs(model, cache_manager) if record else None
+        self.drafter = drafter
+        if drafter is not None:
+            drafter.attach(model, cache_manager, device_graphs=device_graphs)
 
     @torch.inference_mode()
     def submit(self, plan: BatchPlan) -> SubmittedForward:
@@ -109,19 +137,23 @@ class ModelRunner:
         for item in plan.work:
             state = item.state
             cursor = state.cache.cached_seq_len
-            for position in range(cursor, cursor + item.token_count):
-                if position < len(state.prompt_token_ids):
-                    token_ids.append(state.prompt_token_ids[position])
-                else:
-                    output_index = position - len(state.prompt_token_ids)
-                    token_ids.append(state.output_token_ids[output_index])
-                positions.append(position)
+            # Drafts are not known on the host, only the token before them.
+            token_ids += state.known_tokens(cursor, cursor + item.token_count)
+            positions += range(cursor, cursor + item.token_count)
             if item.sample:
                 sample_states.append(state)
                 sample_rows.append(offset + item.token_count - 1)
             offset += item.token_count
 
-        sampling_inputs = upload_sampling_inputs(sample_states, self.device)
+        is_decode = plan.kind == ForwardKind.DECODE
+        decode_tokens = plan.work[0].token_count if is_decode else 1
+        num_drafts = decode_tokens - 1
+        sampling_inputs = upload_sampling_inputs(
+            sample_states, self.device, decode_tokens
+        )
+        input_ids = upload(token_ids, self.device)
+        position_ids = upload(positions, self.device)
+        decode_run: DecodeRun | None = None
         sample_buffer: Tensor | None = None
         sample_request_ids = tuple(state.request_id for state in sample_states)
         error: BaseException | None = None
@@ -129,12 +161,31 @@ class ModelRunner:
         prepared_at = perf_counter()
         try:
             with execution_timer or nullcontext():
-                if self.decode_graphs is not None and plan.kind == ForwardKind.DECODE:
-                    logits = self.decode_graphs.run(token_ids, positions, metadata)
+                drafts = None
+                if num_drafts:
+                    drafts = self.drafter.draft(
+                        sample_states, input_ids, sampling_inputs
+                    )
+                    input_ids = torch.cat((input_ids[:, None], drafts), dim=1).flatten()
+                if is_decode:
+                    decode_run = self.decode_graphs.run(
+                        input_ids, position_ids, metadata
+                    )
+                    logits, hidden_states = decode_run.outputs
                 else:
-                    logits = self._forward(token_ids, positions, metadata, sample_rows)
+                    logits, hidden_states = self._forward(
+                        input_ids, position_ids, metadata, sample_rows
+                    )
+                if self.drafter is not None:
+                    self.drafter.follow(
+                        plan.work, input_ids, position_ids, metadata, hidden_states
+                    )
                 if logits is not None:
                     sampled_tokens = sample_tokens(logits, sampling_inputs)
+                    if drafts is not None:
+                        sampled_tokens = torch.cat(
+                            (drafts, sampled_tokens.view(-1, decode_tokens)), dim=1
+                        )
                     sample_buffer = torch.empty_like(
                         sampled_tokens,
                         device="cpu",
@@ -182,28 +233,49 @@ class ModelRunner:
             prepare_duration=prepared_at - reserved_at,
             dispatch_duration=dispatched_at - prepared_at,
             execution_timer=execution_timer,
+            num_drafts=num_drafts,
+            decode_run=decode_run,
         )
+
+    @torch.inference_mode()
+    def keep_tokens(self, submitted: SubmittedForward, counts: Sequence[int]) -> None:
+        """Discard rejected drafts, so that ``counts`` tokens can be committed.
+
+        Launches work without waiting for it. Later forwards read its results, and
+        run after it on the same stream.
+        """
+        metadata = tuple(
+            self.cache_manager.shorten(item.state.cache, reserved, count)
+            for item, reserved, count in zip(
+                submitted.plan.work, submitted.metadata, counts
+            )
+        )
+        if self.cache_manager.has_recurrent_groups and any(
+            count < item.token_count for item, count in zip(submitted.plan.work, counts)
+        ):
+            submitted.decode_run.rewind(metadata)
 
     def _forward(
         self,
-        token_ids: list[int],
-        positions: list[int],
+        input_ids: Tensor,
+        positions: Tensor,
         metadata: tuple[CacheMetadata, ...],
         sample_rows: list[int],
-    ) -> Tensor | None:
-        """Run the model and return logits of ``sample_rows``, if there are any."""
+    ) -> tuple[Tensor | None, Tensor]:
+        """Return logits of ``sample_rows``, if there are any, and hidden states."""
         hidden_states = None
         if self.prefill_graphs is not None:
-            hidden_states = self.prefill_graphs.run(token_ids, positions, metadata)
+            hidden_states = self.prefill_graphs.run(input_ids, positions, metadata)
         if hidden_states is None:
             hidden_states = self.model(
-                upload(token_ids, self.device),
-                upload(positions, self.device),
+                input_ids,
+                positions,
                 forward_context=ForwardContext(
                     cache=self.cache_manager.create_cache_context(metadata)
                 ),
             )
         if not sample_rows:
-            return None
+            return None, hidden_states
         rows = upload(sample_rows, self.device)
-        return self.model.compute_logits(hidden_states.index_select(0, rows))
+        logits = self.model.compute_logits(hidden_states.index_select(0, rows))
+        return logits, hidden_states

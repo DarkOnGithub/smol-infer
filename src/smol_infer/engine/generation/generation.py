@@ -10,6 +10,7 @@ from time import perf_counter
 from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
+from smol_infer.engine.generation.drafting import MTPDrafter
 from smol_infer.engine.generation.records import TokenOutput
 from smol_infer.engine.generation.request import (
     BatchPlan,
@@ -30,6 +31,11 @@ class GenerationEngine:
     Forwards are recorded and replayed as device graphs if the device and model
     support it. ``device_graphs=False`` always runs the model's Python code,
     for example to profile single kernels or to save the graphs' memory.
+
+    ``drafter`` turns on speculative decoding: each decode forward also verifies
+    the drafter's guesses, and publishes every one the model agrees with. Outputs
+    stay the same, except for rounding on an accelerator. It decodes and prefills
+    in separate forwards, whatever the config's ``execution_mode``.
     """
 
     def __init__(
@@ -40,16 +46,24 @@ class GenerationEngine:
         *,
         telemetry: Telemetry | None = None,
         device_graphs: bool = True,
+        drafter: MTPDrafter | None = None,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager
         self.config = config
-        self.scheduler = Scheduler(cache_manager, config)
+        self.drafter = drafter
+        self._num_drafts = drafter.num_tokens if drafter is not None else 0
+        # One token of each round is held back for prefill.
+        decode_budget = min(config.max_round_tokens - 1, config.max_forward_tokens)
+        if self._num_drafts and decode_budget < 1 + self._num_drafts:
+            raise ValueError("scheduler token limits leave no room for drafts")
+        self.scheduler = Scheduler(cache_manager, config, self._num_drafts)
         self.runner = ModelRunner(
             model,
             cache_manager,
             record_timing=telemetry is not None,
             device_graphs=device_graphs,
+            drafter=drafter,
         )
         self.telemetry = telemetry
         self._inflight: SubmittedForward | None = None
@@ -132,8 +146,9 @@ class GenerationEngine:
         if max_length > self.config.max_seq_len:
             return self._reject(state, "request exceeds max_seq_len")
 
-        # Every request must fit alone, so the oldest can always finish.
-        bound = self.cache_manager.capacity_bound(max_length)
+        # Every request must fit alone, so the oldest can always finish. Its last
+        # drafts can go past its length.
+        bound = self.cache_manager.capacity_bound(max_length + self._num_drafts)
         if any(
             required > capacity
             for required, capacity in zip(bound, self.cache_manager.group_capacities)
@@ -214,34 +229,55 @@ class GenerationEngine:
         A failed forward commits nothing and raises its error, after releasing
         any request cancelled while it was in flight.
         """
+        work = submitted.plan.work
         if submitted.error is not None:
-            for item in submitted.plan.work:
+            for item in work:
                 if item.state.status == RequestStatus.CANCELLED:
                     self.scheduler.release(item.state)
             raise submitted.error
 
-        sampled_tokens: dict[str, int] = {}
-        if submitted.sample_buffer is not None:
-            sampled_ids = submitted.sample_buffer.tolist()
-            sampled_tokens = {
-                request_id: int(token_id)
-                for request_id, token_id in zip(
-                    submitted.sample_request_ids, sampled_ids
-                )
-            }
+        num_drafts = submitted.num_drafts
+        new_tokens = submitted.new_tokens()
         emitted: list[TokenOutput] = []
-        for item in submitted.plan.work:
+        # How many of its tokens each request keeps in the cache.
+        counts = [item.token_count for item in work]
+        for index, item in enumerate(work):
             state = item.state
-            if state.cache is None or state.status != RequestStatus.ACTIVE:
-                if state.status == RequestStatus.CANCELLED:
-                    self.scheduler.release(state)
+            if state.status != RequestStatus.ACTIVE:
                 continue
-            self.scheduler.commit(item)
-            token_id = sampled_tokens.get(state.request_id)
-            if token_id is None:
+            tokens = new_tokens.get(state.request_id, [])
+            if num_drafts:
+                state.drafted_tokens += num_drafts
+                state.accepted_tokens += len(tokens) - 1
+                # The last new token has not been processed, but the one before
+                # the drafts has.
+                counts[index] = len(tokens)
+            emitted += self._publish(state, tokens)
+        if num_drafts:
+            self.runner.keep_tokens(submitted, counts)
+
+        for item, count in zip(work, counts):
+            state = item.state
+            if state.status == RequestStatus.CANCELLED:
+                self.scheduler.release(state)
                 continue
-            state.output_token_ids.append(token_id)
+            # Tokens after a stop token were never published, so there is nothing
+            # to index their blocks by.
+            if state.cache.cached_seq_len + count <= state.known_length:
+                self.scheduler.commit(item, count)
+            if state.status == RequestStatus.FINISHED:
+                self.scheduler.release(state)
+            elif self.drafter is not None:
+                self.drafter.accept(state, count)
+        return emitted
+
+    @staticmethod
+    def _publish(state: RequestState, tokens: Sequence[int]) -> list[TokenOutput]:
+        """Append new tokens until one ends the request."""
+        emitted: list[TokenOutput] = []
+        for token_id in tokens:
             timestamp = perf_counter()
+            state.output_token_ids.append(token_id)
             state.output_timestamps.append(timestamp)
             emitted.append(TokenOutput(state.request_id, token_id, timestamp))
             if (
@@ -249,12 +285,12 @@ class GenerationEngine:
                 or len(state.output_token_ids) >= state.max_new_tokens
             ):
                 state.status = RequestStatus.FINISHED
-                self.scheduler.release(state)
                 logger.debug(
                     "finished request %s after %d tokens",
                     state.request_id,
                     len(state.output_token_ids),
                 )
+                break
         return emitted
 
     def step(self) -> list[TokenOutput]:

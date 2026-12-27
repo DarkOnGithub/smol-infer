@@ -8,7 +8,6 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
 from smol_infer.engine.cache.segments import SegmentedGraph
@@ -59,8 +58,8 @@ class PrefillGraphs:
 
     def run(
         self,
-        token_ids: Sequence[int],
-        positions: Sequence[int],
+        token_ids: Tensor,
+        positions: Tensor,
         metadata: Sequence[CacheMetadata],
     ) -> Tensor | None:
         """Return hidden states, valid until the next call, with padding rows last.
@@ -75,21 +74,21 @@ class PrefillGraphs:
         if capacity not in self._seen:
             self._seen.add(capacity)
             return None
-        padding = [0] * (capacity - num_tokens)
-        token_ids = [*token_ids, *padding]
-        positions = [*positions, *padding]
         recorded = self._graphs.get(capacity)
         if recorded is not None:
-            upload(token_ids, self.device, out=recorded.input_ids)
-            upload(positions, self.device, out=recorded.positions)
+            # Padding rows keep older values, which nothing reads.
+            recorded.input_ids[:num_tokens].copy_(token_ids)
+            recorded.positions[:num_tokens].copy_(positions)
             context = self.cache_manager.create_cache_context(metadata)
             recorded.graph.replay(context, num_tokens)
             return recorded.hidden_states
 
         graph = SegmentedGraph(capacity, self._pool, self._stream)
         context = self.cache_manager.create_cache_context(metadata, recorder=graph)
-        input_ids = upload(token_ids, self.device)
-        position_ids = upload(positions, self.device)
+        input_ids = token_ids.new_zeros(capacity)
+        input_ids[:num_tokens].copy_(token_ids)
+        position_ids = positions.new_zeros(capacity)
+        position_ids[:num_tokens].copy_(positions)
         hidden_states = graph.record(
             lambda: self.model(
                 input_ids, position_ids, forward_context=ForwardContext(cache=context)

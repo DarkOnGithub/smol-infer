@@ -22,7 +22,10 @@ TOP_P_BITS = 30
 
 @dataclass(frozen=True, slots=True)
 class SamplingInputs:
-    """Device parameters with one value per sampled row, each shaped ``[rows, 1]``."""
+    """Device parameters with one value per sampled row, each shaped ``[rows, 1]``.
+
+    Rows are ordered by request, then by output position.
+    """
 
     temperature: Tensor
     # Fixed-point fractions of a row's total weight.
@@ -30,6 +33,17 @@ class SamplingInputs:
     top_p: Tensor
     # Known on the host, so skipping the sort needs no synchronization.
     has_top_p: bool
+    tokens_per_request: int = 1
+
+    def at(self, index: int) -> SamplingInputs:
+        """Select each request's row for its output ``index`` positions ahead."""
+        step = self.tokens_per_request
+        return SamplingInputs(
+            self.temperature[index::step],
+            self.draw[index::step],
+            self.top_p[index::step],
+            self.has_top_p,
+        )
 
 
 def random_draw(seed: int, position: int) -> int:
@@ -39,21 +53,22 @@ def random_draw(seed: int, position: int) -> int:
 
 
 def upload_sampling_inputs(
-    states: Sequence[RequestState], device: torch.device
+    states: Sequence[RequestState], device: torch.device, num_tokens: int = 1
 ) -> SamplingInputs | None:
-    """Upload parameters for the next output of each state, in row order.
+    """Upload parameters for the next ``num_tokens`` outputs of each state.
 
     Returns ``None`` when every row is greedy, which needs no parameters.
     """
-    params = [state.sampling for state in states]
+    params = [state.sampling for state in states for _ in range(num_tokens)]
     if all(p.temperature == 0 for p in params):
         return None
     temperature = upload([p.temperature for p in params], device, torch.float32)
     draw, top_p = upload(
         [
             [
-                random_draw(state.sampling.seed, len(state.output_token_ids))
+                random_draw(state.sampling.seed, len(state.output_token_ids) + index)
                 for state in states
+                for index in range(num_tokens)
             ],
             [ceil(p.top_p * 2**TOP_P_BITS) for p in params],
         ],
@@ -64,6 +79,7 @@ def upload_sampling_inputs(
         draw=draw,
         top_p=top_p,
         has_top_p=any(p.temperature > 0 and p.top_p < 1 for p in params),
+        tokens_per_request=num_tokens,
     )
 
 

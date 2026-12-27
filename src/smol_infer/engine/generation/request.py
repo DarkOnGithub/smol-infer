@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.engine.cache.block_hash import hash_block
@@ -47,6 +48,11 @@ class RequestState:
     recomputed_tokens: int = 0
     # Tokens skipped by prefix hits, including after evictions.
     prefix_hit_tokens: int = 0
+    # Tokens the drafter proposed, and how many of them the model agreed with.
+    drafted_tokens: int = 0
+    accepted_tokens: int = 0
+    # Whatever the engine's drafter keeps for this request.
+    draft: Any = field(default=None, repr=False)
     # One chained hash per known full block; stays empty without prefix caching.
     block_hashes: list[bytes] = field(default_factory=list, repr=False)
     # Arrival order: older requests keep their cache ahead of younger ones.
@@ -59,18 +65,26 @@ class RequestState:
     def __post_init__(self) -> None:
         self.prefill_length = len(self.prompt_token_ids)
 
+    @property
+    def known_length(self) -> int:
+        return len(self.prompt_token_ids) + len(self.output_token_ids)
+
+    def known_tokens(self, start: int, stop: int) -> tuple[int, ...]:
+        """Return tokens of the prompt followed by the output."""
+        prompt_length = len(self.prompt_token_ids)
+        token_ids = self.prompt_token_ids[start:stop]
+        if stop > prompt_length:
+            token_ids += tuple(
+                self.output_token_ids[
+                    max(0, start - prompt_length) : stop - prompt_length
+                ]
+            )
+        return token_ids
+
     def hash_blocks(self, seq_len: int, block_size: int) -> None:
         """Extend ``block_hashes`` over the full blocks of the first ``seq_len``."""
-        prompt_length = len(self.prompt_token_ids)
         for index in range(len(self.block_hashes), seq_len // block_size):
-            start, stop = index * block_size, (index + 1) * block_size
-            token_ids = self.prompt_token_ids[start:stop]
-            if stop > prompt_length:
-                token_ids += tuple(
-                    self.output_token_ids[
-                        max(0, start - prompt_length) : stop - prompt_length
-                    ]
-                )
+            token_ids = self.known_tokens(index * block_size, (index + 1) * block_size)
             parent = self.block_hashes[-1] if self.block_hashes else b""
             self.block_hashes.append(hash_block(parent, token_ids))
 
@@ -83,6 +97,7 @@ class RequestState:
 @dataclass(frozen=True, slots=True)
 class WorkItem:
     state: RequestState
+    # A decoding request adds its newest token, plus any drafts to verify.
     token_count: int
     sample: bool
     # Fixed at planning time; the live cursor moves when the forward commits.
