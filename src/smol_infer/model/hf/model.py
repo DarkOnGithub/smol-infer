@@ -3,9 +3,15 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from transformers import DynamicCache, PreTrainedModel
-from transformers.cache_utils import Cache, DynamicLayer, LinearAttentionLayer
+from transformers.cache_utils import (
+    Cache,
+    DynamicLayer,
+    LinearAttentionLayer,
+    MtpCache,
+)
+from transformers.modeling_layers import MtpLayer, MtpModel
 
 from smol_infer.components.mixins.attention_mixin import AttentionMixin
 from smol_infer.config.engine_config import EngineConfig
@@ -13,10 +19,12 @@ from smol_infer.model.base_model import BaseModel
 from smol_infer.model.forward_context import ForwardContext
 from smol_infer.model.hf.adapter import (
     ATTENTION_NAME,
+    GatedDeltaLayer,
     PagedLayer,
     RecurrentLayer,
     use_engine_kernels,
 )
+from smol_infer.model.hf.adapter.layer import EngineLayer
 
 
 class TransformersModel(BaseModel):
@@ -30,10 +38,13 @@ class TransformersModel(BaseModel):
     attention interface or recurrent states through its cache. One-token probes
     find each layer's cache tensors. Other layer types, such as sliding windows,
     raise ``ValueError``, as do models that adjust the output head's logits.
+
+    ``mtp`` is the model's multi-token prediction head, from :func:`load_mtp`. It
+    needs a single layer with full attention, and is taken over as well.
     """
 
     @torch.inference_mode()
-    def __init__(self, model: PreTrainedModel) -> None:
+    def __init__(self, model: PreTrainedModel, mtp: MtpModel | None = None) -> None:
         super().__init__(config=EngineConfig(model.config), prefix="")
         self.model = model.requires_grad_(False).eval()
         # Unregistered, because these modules already belong to ``model``.
@@ -49,8 +60,14 @@ class TransformersModel(BaseModel):
         if not torch.allclose(logits.float(), expected.float(), rtol=1e-2, atol=1e-2):
             raise ValueError(f"{type(model).__name__} post-processes its logits")
 
-        self._layers = [self._adapt_layer(i, x) for i, x in enumerate(probe.layers)]
+        self._layers = [
+            self._adapt_layer(decoder.layers[index], index, probed)
+            for index, probed in enumerate(probe.layers)
+        ]
         self._cache = Cache(layers=self._layers)
+        self._mtp_layers: list[EngineLayer] = []
+        if mtp is not None:
+            self._adapt_mtp(mtp, token, hidden.last_hidden_state)
         decoder.set_attn_implementation(ATTENTION_NAME)
         use_engine_kernels(decoder)
         # This RoPE type branches on the longest position in each forward.
@@ -59,8 +76,24 @@ class TransformersModel(BaseModel):
             for module in decoder.modules()
         )
 
-    def _adapt_layer(self, index: int, probed: Any) -> PagedLayer | RecurrentLayer:
-        block = self._decoder[0].layers[index]
+    def _adapt_mtp(self, mtp: MtpModel, token: Tensor, hidden: Tensor) -> None:
+        # Heads with more layers use each of them for one draft only.
+        if len(mtp.layers) != 1 or type(mtp.layers[0]) is not MtpLayer:
+            raise ValueError("only MTP heads with one ordinary layer are supported")
+        self.mtp = mtp.requires_grad_(False).eval()
+        probe = MtpCache(config=mtp.config)
+        mtp.forward_layer(0, hidden, torch.ones_like(token), probe, input_ids=token)
+        if type(probe.layers[0]) is not DynamicLayer:
+            raise ValueError("only MTP heads with full attention are supported")
+        layer = self._adapt_layer(mtp.layers[0].mtp_block, 0, probe.layers[0])
+        self._mtp_layers.append(layer)
+        self._mtp_cache = Cache(layers=self._mtp_layers)
+        mtp.set_attn_implementation(ATTENTION_NAME)
+        use_engine_kernels(mtp)
+
+    def _adapt_layer(
+        self, block: nn.Module, index: int, probed: Any
+    ) -> PagedLayer | RecurrentLayer | GatedDeltaLayer:
         modules = [
             module
             for module in block.modules()
@@ -70,6 +103,8 @@ class TransformersModel(BaseModel):
         if type(probed) is DynamicLayer and probed.is_initialized:
             return PagedLayer(probed, modules)
         if type(probed) is LinearAttentionLayer:
+            if GatedDeltaLayer.supports(modules[0]):
+                return GatedDeltaLayer(modules[0])
             return RecurrentLayer(probed, modules[0])
         raise ValueError(
             f"{type(self.model).__name__} layer {index} needs unsupported cache "
@@ -77,7 +112,7 @@ class TransformersModel(BaseModel):
         )
 
     def cache_layers(self) -> list[AttentionMixin]:
-        return list(self._layers)
+        return [*self._layers, *self._mtp_layers]
 
     def forward(
         self,
@@ -95,6 +130,24 @@ class TransformersModel(BaseModel):
             use_cache=True,
         )
         return output.last_hidden_state.squeeze(0)
+
+    def forward_mtp(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        previous_hidden: Tensor,
+        *,
+        forward_context: ForwardContext,
+    ) -> Tensor:
+        for layer in self._mtp_layers:
+            layer.context = forward_context.cache
+        return self.mtp.forward_layer(
+            0,
+            previous_hidden.unsqueeze(0),
+            positions.unsqueeze(0),
+            self._mtp_cache,
+            input_ids=input_ids.unsqueeze(0),
+        ).squeeze(0)
 
     def compute_logits(self, hidden_states: Tensor) -> Tensor:
         return self._head[0](hidden_states)

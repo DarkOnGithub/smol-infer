@@ -165,7 +165,7 @@ class MTPDrafter:
             if item.state.draft is None:
                 # The token before a request's first, or before a reused prefix's
                 # end, has no known hidden state. That only affects one entry.
-                item.state.draft = _HeadInput(hidden_states.new_zeros(self._width))
+                item.state.draft = _HeadInput(torch.zeros_like(hidden_states[0]))
         previous = hidden_states.roll(1, dims=0)
         previous[upload(starts[:-1], self.device)] = torch.stack(
             [item.state.draft.last for item in work]
@@ -181,10 +181,6 @@ class MTPDrafter:
         ends = upload([end - 1 for end in starts[1:]], self.device)
         for item, last in zip(work, hidden_states.index_select(0, ends).split(1)):
             item.state.draft.pending = last
-
-    @property
-    def _width(self) -> int:
-        return self.model.mtp.hidden_size
 
     def accept(self, state: RequestState, num_tokens: int) -> None:
         """Learn how many tokens of the last forward the target committed."""

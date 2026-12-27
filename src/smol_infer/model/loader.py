@@ -15,6 +15,7 @@ from smol_infer.model.base_model import BaseModel
 from smol_infer.model.gguf import GGUFFile, find_gguf, load_gguf_weights
 from smol_infer.model.hf import TransformersModel
 from smol_infer.model.hf.gguf import load_hf_gguf
+from smol_infer.model.hf.mtp import load_mtp
 from smol_infer.model.registry import is_registered, resolve_model
 
 type Implementation = Literal["auto", "native", "transformers"]
@@ -43,7 +44,8 @@ def load_model(
     ``triton_int8`` speeds up long prompts by rounding activations to int8.
 
     ``mtp`` also loads the multi-token prediction head, for :class:`MTPDrafter`.
-    Only native models support it, and many GGUF files leave it out.
+    Through Hugging Face, it must have a single full-attention layer and cannot come
+    from a GGUF file. Many GGUF files leave it out anyway.
     """
     config = AutoConfig.from_pretrained(model_id)
     native = implementation == "native" or (
@@ -59,9 +61,9 @@ def load_model(
             model, file, sources, torch.device(device), dtype, quantized_linear
         )
         return model.eval()
-    if mtp:
-        raise ValueError("MTP heads need a native model")
     if gguf is not None:
+        if mtp:
+            raise ValueError("loading an MTP head from GGUF needs a native model")
         file = GGUFFile(find_gguf(gguf))
         hf_model = load_hf_gguf(
             config, file, torch.device(device), dtype, quantized_linear
@@ -69,7 +71,7 @@ def load_model(
         return TransformersModel(hf_model)
     model_type = getattr(transformers, config.architectures[0])
     model = model_type.from_pretrained(model_id, dtype=dtype).to(device)
-    return TransformersModel(model)
+    return TransformersModel(model, load_mtp(model) if mtp else None)
 
 
 def _build_empty(config: PreTrainedConfig, mtp: bool) -> BaseModel:

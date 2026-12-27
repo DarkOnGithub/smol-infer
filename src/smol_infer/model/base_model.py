@@ -25,7 +25,7 @@ class BaseModel(nn.Module, ABC):
         self.prefix = prefix
         self.model_config = config.model_config
         # The multi-token prediction head, if it was loaded. Its attention layers
-        # use the same cache as the model's. Has a ``hidden_size``.
+        # use the same cache as the model's.
         self.mtp: nn.Module | None = None
 
     def cache_layers(self) -> list[AttentionMixin]:
