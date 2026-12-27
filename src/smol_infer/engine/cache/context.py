@@ -143,16 +143,11 @@ class _RecurrentRows:
 
 
 class _RecurrentBatches:
-    """The pack's requests, grouped by how many tokens they add.
+    """The pack's requests, grouped by how many tokens they add."""
 
-    A layer's ``decode`` handles rows whose state ends before their last token.
-    Other layers get only the tokens that count, so ``trim`` groups by those.
-    """
-
-    def __init__(self, group_index: int, device: torch.device, trim: bool) -> None:
+    def __init__(self, group_index: int, device: torch.device) -> None:
         self.group_index = group_index
         self.device = device
-        self.trim = trim
         self.batches: list[_RecurrentRows] = []
 
     def _upload_slots(
@@ -173,13 +168,12 @@ class _RecurrentBatches:
         by_length: dict[int, list[tuple[int, CacheMetadata]]] = {}
         offset = 0
         for item in metadata:
-            length = item.state_length if self.trim else item.num_new_tokens
-            by_length.setdefault(length, []).append((offset, item))
+            by_length.setdefault(item.num_new_tokens, []).append((offset, item))
             offset += item.num_new_tokens
         for length, rows in by_length.items():
             has_history = [item.previous_seq_len > 0 for _, item in rows]
             tokens = None
-            if len(rows) * length != offset:
+            if len(by_length) > 1:
                 tokens = upload(
                     [start + index for start, _ in rows for index in range(length)],
                     device,
@@ -383,18 +377,16 @@ class CacheContext:
             if rows.tokens is None:
                 return result
             if output is None:
-                # Rows that no batch covers still go through later layers, where a
-                # NaN would spread to other rows.
-                output = result.new_zeros((inputs[0].shape[0], *result.shape[1:]))
+                output = result.new_empty((inputs[0].shape[0], *result.shape[1:]))
             output.index_copy_(0, rows.tokens, result)
         return output
 
     def _recurrent_batches(self, call: RecurrentCall) -> _RecurrentBatches:
         cache = self.get_layer_cache(call.layer)
-        group, trim = cache.group_index, call.decode is None
+        group = cache.group_index
         device = next(iter(cache.tensors.values())).device
         return self._share(
-            ("recurrent", group, trim), lambda: _RecurrentBatches(group, device, trim)
+            ("recurrent", group), lambda: _RecurrentBatches(group, device)
         )
 
     def _advance_states(self, call: RecurrentCall, rows: _RecurrentRows) -> Tensor:
@@ -411,38 +403,54 @@ class CacheContext:
             scatter_paged(tensor, state, rows.slots[1])
         return result
 
+    def _shorten_states(self, call: RecurrentCall, rows: _RecurrentRows) -> None:
+        """Replace stored states by those after each row's first tokens.
+
+        ``step`` only returns states after its last token, so this takes one token
+        at a time and picks each row's state when it gets there. Shapes thus do not
+        depend on the lengths, which lets a device graph record it.
+        """
+        tensors = tuple(self.get_layer_cache(call.layer).tensors.values())
+        inputs = tuple(rows.batch(packed) for packed in call.inputs)
+        states = tuple(rows.read(tensor) for tensor in tensors)
+        _, write_slots, lengths = rows.slots
+        # Rows that keep all their tokens already have the right state.
+        kept = [tensor.flatten(0, 1).index_select(0, write_slots) for tensor in tensors]
+        for index in range(rows.length - 1):
+            _, states = call.step(states, *(x[:, index : index + 1] for x in inputs))
+            ends_here = lengths == index + 1
+            kept = [
+                torch.where(ends_here.view(-1, *[1] * (old.ndim - 1)), state, old)
+                for state, old in zip(states, kept, strict=True)
+            ]
+        for tensor, state in zip(tensors, kept, strict=True):
+            scatter_paged(tensor, state, write_slots)
+
     def take_recurrent_calls(self) -> tuple[RecurrentCall, ...]:
         """Return the calls of the forward that just ran, and forget them."""
         calls = tuple(self._recurrent_calls)
         self._recurrent_calls.clear()
         return calls
 
-    def shorten_states(self, metadata: Sequence[CacheMetadata]) -> None:
-        """Load the state lengths in ``metadata`` for layers with a ``decode``.
+    def load_state_lengths(self, metadata: Sequence[CacheMetadata]) -> None:
+        """Set after how many tokens :meth:`rewind` stores each recurrent state.
 
         Everything else must equal the metadata of the forward that just ran.
         """
         for inputs in self._shared.values():
-            if isinstance(inputs, _RecurrentBatches) and not inputs.trim:
+            if isinstance(inputs, _RecurrentBatches):
                 inputs.load(metadata)
 
-    def rewind(
-        self, metadata: Sequence[CacheMetadata], calls: Sequence[RecurrentCall]
-    ) -> None:
-        """Store recurrent states again, at the lengths in ``metadata``.
+    def rewind(self, calls: Sequence[RecurrentCall]) -> None:
+        """Store recurrent states again, at the lengths loaded before.
 
         ``calls`` are those of the forward that just ran. Their layers start over
         from the committed states, which that forward left intact. Nothing else in
         the model needs to run again, because KV past a length is ignored.
         """
-        self.shorten_states(metadata)
-        self.repeat_recurrent([call for call in calls if call.decode is not None])
-        # The others batch tokens by length, so they need new inputs.
-        trimmed = CacheContext(tuple(metadata), self.layer_caches, self.executors)
-        trimmed.repeat_recurrent([call for call in calls if call.decode is None])
-
-    def repeat_recurrent(self, calls: Sequence[RecurrentCall]) -> None:
-        """Run ``calls`` again for their states, with this context's inputs."""
         for call in calls:
             for rows in self._recurrent_batches(call).batches:
-                self._advance_states(call, rows)
+                if call.decode is not None and rows.can_decode:
+                    self._advance_states(call, rows)
+                else:
+                    self._shorten_states(call, rows)

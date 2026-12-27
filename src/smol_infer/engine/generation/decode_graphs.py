@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 from torch import Tensor
@@ -28,7 +28,8 @@ class DecodeRun:
 
     outputs: tuple[Tensor, ...]
     _context: CacheContext
-    _calls: tuple[RecurrentCall, ...]
+    # Either the layers to launch again, or a recording of doing so.
+    _calls: tuple[RecurrentCall, ...] = ()
     _rewind_graph: torch.cuda.CUDAGraph | None = None
 
     def rewind(self, metadata: Sequence[CacheMetadata]) -> None:
@@ -36,10 +37,10 @@ class DecodeRun:
 
         Only valid until the next run, and for forwards of several tokens.
         """
+        self._context.load_state_lengths(metadata)
         if self._rewind_graph is None:
-            self._context.rewind(metadata, self._calls)
+            self._context.rewind(self._calls)
         else:
-            self._context.shorten_states(metadata)
             self._rewind_graph.replay()
 
 
@@ -155,16 +156,12 @@ class DecodeGraphs:
         # Holding their inputs keeps the next recording from overwriting them.
         calls = context.take_recurrent_calls()
         rewind_graph = None
-        # Without a ``decode``, how tokens are batched depends on the lengths.
-        if calls and all(call.decode is not None for call in calls):
+        if calls:
             rewind_graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(rewind_graph, pool=self._pool):
-                context.repeat_recurrent(calls)
+                context.rewind(calls)
         # From here on, other shapes may reuse the memory, since results are only
         # valid until the next run. Logits would otherwise add up to a lot.
-        calls = tuple(
-            replace(call, inputs=tuple(map(borrow, call.inputs))) for call in calls
-        )
         outputs = tuple(map(borrow, outputs))
-        run = DecodeRun(outputs, context, calls, rewind_graph)
+        run = DecodeRun(outputs, context, _rewind_graph=rewind_graph)
         self._graphs[shape] = _DecodeGraph(graph, inputs, run)
