@@ -30,11 +30,22 @@ class CacheMetadata:
     Each group carries metadata specific to its retention strategy:
     :class:`FullCacheGroupMetadata` for token pages or
     :class:`RecurrentCacheGroupMetadata` for fixed-size recurrent state.
+
+    Recurrent states are stored after the first ``num_kept_tokens`` new tokens,
+    or after all of them by default. The rest are rejected drafts.
     """
 
     previous_seq_len: int
     num_new_tokens: int
     group_metadata: tuple[CacheGroupMetadata, ...]
+    num_kept_tokens: int | None = None
+
+    @property
+    def state_length(self) -> int:
+        """New tokens that the stored recurrent states cover."""
+        if self.num_kept_tokens is None:
+            return self.num_new_tokens
+        return self.num_kept_tokens
 
     @property
     def total_seq_len(self) -> int:

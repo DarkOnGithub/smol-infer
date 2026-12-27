@@ -90,6 +90,7 @@ def gated_delta_decode(
     states: Tensor,
     read_slots: Tensor,
     write_slots: Tensor,
+    lengths: Tensor,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -98,31 +99,36 @@ def gated_delta_decode(
     A_log: Tensor,
     dt_bias: Tensor,
 ) -> Tensor:
-    """Advance cached states by one token per row, as ``gated_delta_rule`` would.
+    """Advance cached states by a few tokens, as ``gated_delta_rule`` would.
 
     ``states`` is ``[slots, heads, key_dim, value_dim]`` in float32. Each row
-    reads slot ``read_slots[row]`` and writes ``write_slots[row]``; the two sets
-    must not overlap, so that an abandoned forward leaves its input state intact.
-    ``q``, ``k``, and ``v`` are ``[rows, heads, dim]``, where ``q`` and ``k`` may
-    have fewer heads. ``a`` and ``b`` are ``[rows, heads]`` and give::
+    reads slot ``read_slots[row]`` and stores its state after the first
+    ``lengths[row]`` tokens in ``write_slots[row]``. A row may write the slot it
+    reads, but no other row's. ``q``, ``k``, and ``v`` are
+    ``[rows, time, heads, dim]``, where ``q`` and ``k`` may have fewer heads.
+    ``a`` and ``b`` are ``[rows, time, heads]`` and give::
 
         log_decay = -exp(A_log) * softplus(a + dt_bias)
         beta = sigmoid(b)
 
-    Returns ``[rows, heads, value_dim]`` in the dtype of ``v``.
+    Returns ``[rows, time, heads, value_dim]`` in the dtype of ``v``. Outputs past
+    a row's length mean nothing but are finite: later layers still process them,
+    and a NaN would spread through attention even with a weight of zero.
     """
     log_decay = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    # A token with zero beta and log decay leaves the state as it is.
+    kept = torch.arange(q.shape[1], device=q.device) < lengths[:, None]
     output, state = gated_delta_rule(
-        q.unsqueeze(1),
-        k.unsqueeze(1),
-        v.unsqueeze(1),
-        log_decay.unsqueeze(1),
-        b.float().sigmoid().unsqueeze(1),
+        q,
+        k,
+        v,
+        log_decay * kept[..., None],
+        b.float().sigmoid() * kept[..., None],
         initial_state=states.index_select(0, read_slots),
         output_final_state=True,
     )
     states.index_copy_(0, write_slots, state)
-    return output.squeeze(1)
+    return output
 
 
 def _step(

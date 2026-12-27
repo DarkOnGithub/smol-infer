@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 
 import torch
@@ -154,6 +155,10 @@ class CacheManager:
         return self.prefix_caching and bool(self._recurrent_groups)
 
     @property
+    def has_recurrent_groups(self) -> bool:
+        return bool(self._recurrent_groups)
+
+    @property
     def group_count(self) -> int:
         return len(self._allocators)
 
@@ -222,6 +227,7 @@ class CacheManager:
         metadata: Sequence[CacheMetadata],
         decode_shape: DecodeShape | None = None,
         recorder: SegmentedGraph | None = None,
+        rewindable: bool = False,
     ) -> CacheContext:
         """Bind reservations to model-facing per-layer cache tensors.
 
@@ -230,6 +236,7 @@ class CacheManager:
         manager itself. ``decode_shape`` makes the context reloadable, which a
         recorded decode forward needs; see :meth:`CacheContext.reload`.
         ``recorder`` records any other forward around its cache operations.
+        ``rewindable`` allows :meth:`CacheContext.rewind` after the forward.
         """
         reservations = tuple(metadata)
         for reservation in reservations:
@@ -252,7 +259,12 @@ class CacheManager:
                     )
 
         return CacheContext(
-            reservations, self._layer_caches, self._executors, decode_shape, recorder
+            reservations,
+            self._layer_caches,
+            self._executors,
+            decode_shape,
+            recorder,
+            rewindable,
         )
 
     def get_group_layers(self, group_index: int) -> tuple[AttentionMixin, ...]:
@@ -401,8 +413,22 @@ class CacheManager:
                 request_cache._rolling_states[group] = (committed, block_hash)
         request_cache._block_tables = tuple(tables)
 
+    def shorten(
+        self, request_cache: RequestCache, metadata: CacheMetadata, num_tokens: int
+    ) -> CacheMetadata:
+        """Keep only the first ``num_tokens`` of the request's last reservation.
+
+        Returns the metadata with which :meth:`CacheContext.rewind` stores recurrent
+        states at that length. Exactly ``num_tokens`` can then be committed. KV
+        written past them is ignored, and its blocks stay reserved for the next
+        tokens.
+        """
+        self._validate_request_cache(request_cache)
+        request_cache._reserved_seq_len = metadata.previous_seq_len + num_tokens
+        return replace(metadata, num_kept_tokens=num_tokens)
+
     def reserve(
-        self, request_cache: RequestCache, num_new_tokens: int
+        self, request_cache: RequestCache, num_new_tokens: int, uncommitted: int = 0
     ) -> CacheMetadata:
         """Reserve blocks and return an immutable execution-metadata snapshot.
 
@@ -412,16 +438,22 @@ class CacheManager:
         Retrying without advancing reuses reserved capacity and the same pending
         recurrent-state buffer. A recurrent state is committed only by advancing
         the full nonzero reservation.
+
+        ``uncommitted`` continues from that many tokens which earlier forwards
+        already wrote past the committed length, such as drafts. Recurrent states
+        then advance within the pending buffer, so the committed one survives.
         """
         if type(num_new_tokens) is not int or num_new_tokens < 0:
             raise ValueError("num_new_tokens must be a nonnegative integer")
         self._validate_request_cache(request_cache)
 
-        previous_seq_len = request_cache.cached_seq_len
+        previous_seq_len = request_cache.cached_seq_len + uncommitted
         total_seq_len = previous_seq_len + num_new_tokens
         block_size = self.config.block_size
         previous_tables = request_cache.block_tables
-        additional_counts = self.additional_blocks(request_cache, num_new_tokens)
+        additional_counts = self.additional_blocks(
+            request_cache, uncommitted + num_new_tokens
+        )
         for allocator, count in zip(self._allocators, additional_counts):
             if not allocator.can_allocate(count):
                 raise MemoryError("Insufficient free cache blocks")
@@ -454,7 +486,7 @@ class CacheManager:
             state_slots = None
             if table:
                 committed, pending = table
-                state_slots = (committed, pending)
+                state_slots = (pending if uncommitted else committed, pending)
             group_metadata.append(RecurrentCacheGroupMetadata(state_slots))
 
         request_cache._block_tables = tables
