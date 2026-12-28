@@ -159,6 +159,14 @@ class CacheManager:
         return bool(self._recurrent_groups)
 
     @property
+    def pads_histories(self) -> bool:
+        """Whether recorded decodes slow down with the block count they allow.
+
+        Depends on the attention kernels, which the first forward chooses.
+        """
+        return self._executors.pads_histories
+
+    @property
     def group_count(self) -> int:
         return len(self._allocators)
 

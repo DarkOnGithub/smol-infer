@@ -34,6 +34,10 @@ class PagedAttention(ABC):
     replaces the previous one.
     """
 
+    # Whether decoding costs more with a higher ``max_blocks``, because histories
+    # are padded to it. Otherwise it only sizes a buffer.
+    pads_histories: bool
+
     @abstractmethod
     def plan(
         self,

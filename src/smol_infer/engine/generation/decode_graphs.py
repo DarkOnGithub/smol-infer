@@ -15,7 +15,8 @@ from smol_infer.engine.cache.segments import borrow
 
 # Bounds memory when batch sizes keep changing; the least recently used go first.
 MAX_GRAPHS = 32
-# Short histories share one shape, so early growth does not record again.
+# Where the block count matters, short histories share one shape, so early growth
+# does not record again.
 MIN_BLOCKS = 16
 
 # Called as ``forward(input_ids, positions, context, *inputs)``.
@@ -53,11 +54,18 @@ class _DecodeGraph:
     run: DecodeRun
 
 
-def _decode_shape(metadata: Sequence[CacheMetadata]) -> DecodeShape:
-    """Return the batch size, tokens per request, and a rounded-up block count.
+def _decode_shape(
+    metadata: Sequence[CacheMetadata], cache_manager: CacheManager
+) -> DecodeShape:
+    """Return the batch size, tokens per request, and a limit on their blocks.
 
-    Doubling keeps the number of recordings logarithmic in sequence length.
+    The limit is the whole cache unless attention pads histories to it. Then it is
+    the longest history, rounded up by doubling, which keeps the number of
+    recordings logarithmic in sequence length.
     """
+    batch_size, num_tokens = len(metadata), metadata[0].num_new_tokens
+    if not cache_manager.pads_histories:
+        return batch_size, num_tokens, cache_manager.config.num_blocks
     most_blocks = max(
         (
             len(group.block_table)
@@ -70,7 +78,7 @@ def _decode_shape(metadata: Sequence[CacheMetadata]) -> DecodeShape:
     blocks = MIN_BLOCKS
     while blocks < most_blocks:
         blocks *= 2
-    return len(metadata), metadata[0].num_new_tokens, blocks
+    return batch_size, num_tokens, blocks
 
 
 class DecodeGraphs:
@@ -118,7 +126,7 @@ class DecodeGraphs:
         All tensors have one row per token, and further ``inputs`` keep their
         shape between calls of equal :data:`DecodeShape`.
         """
-        shape = _decode_shape(metadata)
+        shape = _decode_shape(metadata, self.cache_manager)
         inputs = (input_ids, positions, *inputs)
         recorded = self._graphs.pop(shape, None)
         if recorded is not None:

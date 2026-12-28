@@ -22,6 +22,8 @@ class _SDPADecode(PagedAttention):
     Every history is padded to ``max_blocks``.
     """
 
+    pads_histories = True
+
     def __init__(
         self, spec: PagedAttentionSpec, query_len: int, max_blocks: int
     ) -> None:
@@ -86,6 +88,8 @@ class SDPAPagedAttention(PagedAttention):
     Decode-only plans share one call over padded histories. Other plans call
     SDPA per request, because padding would waste work on uneven prefills.
     """
+
+    pads_histories = True
 
     def __init__(self, spec: PagedAttentionSpec) -> None:
         self.spec = spec

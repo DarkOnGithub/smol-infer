@@ -51,6 +51,11 @@ class PagedExecutors:
         self.variant = variant
         self._executors: dict[tuple[int, PagedAttentionSpec], PagedAttention] = {}
 
+    @property
+    def pads_histories(self) -> bool:
+        """Whether any executor created so far pads recorded decodes."""
+        return any(executor.pads_histories for executor in self._executors.values())
+
     def get(self, group_index: int, spec: PagedAttentionSpec) -> PagedAttention:
         executor = self._executors.get((group_index, spec))
         if executor is None:

@@ -59,6 +59,8 @@ class FlashInferPagedAttention(PagedAttention):
     drafts do, then corrupts the earlier plan and can hang the device.
     """
 
+    pads_histories = False
+
     def __init__(self, spec: PagedAttentionSpec) -> None:
         # Importing FlashInfer takes seconds; only pay for it when it is used.
         import flashinfer
