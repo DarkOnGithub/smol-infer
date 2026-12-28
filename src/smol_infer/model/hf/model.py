@@ -24,7 +24,7 @@ from smol_infer.model.hf.adapter import (
     RecurrentLayer,
     use_engine_kernels,
 )
-from smol_infer.model.hf.adapter.layer import EngineLayer
+from smol_infer.model.hf.adapter.layer import EngineLayer, bind_context
 
 
 class TransformersModel(BaseModel):
@@ -121,14 +121,13 @@ class TransformersModel(BaseModel):
         *,
         forward_context: ForwardContext,
     ) -> Tensor:
-        for layer in self._layers:
-            layer.context = forward_context.cache
-        output = self._decoder[0](
-            input_ids=input_ids.unsqueeze(0),
-            position_ids=positions.unsqueeze(0),
-            cache=self._cache,
-            use_cache=True,
-        )
+        with bind_context(self._layers, forward_context.cache):
+            output = self._decoder[0](
+                input_ids=input_ids.unsqueeze(0),
+                position_ids=positions.unsqueeze(0),
+                cache=self._cache,
+                use_cache=True,
+            )
         return output.last_hidden_state.squeeze(0)
 
     def forward_mtp(
@@ -139,15 +138,15 @@ class TransformersModel(BaseModel):
         *,
         forward_context: ForwardContext,
     ) -> Tensor:
-        for layer in self._mtp_layers:
-            layer.context = forward_context.cache
-        return self.mtp.forward_layer(
-            0,
-            previous_hidden.unsqueeze(0),
-            positions.unsqueeze(0),
-            self._mtp_cache,
-            input_ids=input_ids.unsqueeze(0),
-        ).squeeze(0)
+        with bind_context(self._mtp_layers, forward_context.cache):
+            hidden_states = self.mtp.forward_layer(
+                0,
+                previous_hidden.unsqueeze(0),
+                positions.unsqueeze(0),
+                self._mtp_cache,
+                input_ids=input_ids.unsqueeze(0),
+            )
+        return hidden_states.squeeze(0)
 
     def compute_logits(self, hidden_states: Tensor) -> Tensor:
         return self._head[0](hidden_states)
