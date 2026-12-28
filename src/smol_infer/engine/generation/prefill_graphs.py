@@ -40,8 +40,8 @@ class PrefillGraphs:
 
     There is one graph per token count, rounded up and padded. It fits any split
     into requests; see :class:`SegmentedGraph`. A size is recorded the second time
-    it occurs. Graphs share a memory pool, which is safe because only one forward
-    is in flight.
+    it occurs. Graphs share a memory pool, which is safe because forwards run in order on
+    one stream.
     """
 
     def __init__(self, model: BaseModel, cache_manager: CacheManager) -> None:

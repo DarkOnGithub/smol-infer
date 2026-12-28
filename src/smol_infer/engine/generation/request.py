@@ -32,6 +32,8 @@ class RequestState:
     status: RequestStatus
     arrived_at: float
     output_token_ids: list[int]
+    # Whether one more output was sampled, but has not reached the host yet.
+    has_unread_output: bool = False
     sampling: SamplingParams = GREEDY
     # Prompt lengths where the caller expects other prompts to diverge.
     cache_breakpoints: tuple[int, ...] = ()
@@ -68,6 +70,11 @@ class RequestState:
     @property
     def known_length(self) -> int:
         return len(self.prompt_token_ids) + len(self.output_token_ids)
+
+    @property
+    def num_sampled(self) -> int:
+        """Outputs sampled so far, including one that the host cannot read yet."""
+        return len(self.output_token_ids) + self.has_unread_output
 
     def known_tokens(self, start: int, stop: int) -> tuple[int, ...]:
         """Return tokens of the prompt followed by the output."""

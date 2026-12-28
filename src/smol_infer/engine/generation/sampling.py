@@ -58,7 +58,7 @@ def upload_sampling_inputs(
     temperature = upload([p.temperature for p in params], device, torch.float32)
     fractions = [
         [
-            random_draw(state.sampling.seed, len(state.output_token_ids) + index)
+            random_draw(state.sampling.seed, state.num_sampled + index)
             for state in states
             for index in range(num_tokens)
         ]

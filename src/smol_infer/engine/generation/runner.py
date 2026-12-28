@@ -56,6 +56,10 @@ class SubmittedForward:
     # Drafts per request that this forward verifies.
     num_drafts: int = 0
     decode_run: DecodeRun | None = None
+    # The new tokens on the device, one per entry of ``sample_request_ids``.
+    sampled_tokens: Tensor | None = None
+    # Whether the next forward was planned as if this one had completed.
+    is_committed: bool = False
 
     def new_tokens(self) -> dict[str, list[int]]:
         """Return each sampled request's new tokens. Requires completion.
@@ -114,8 +118,14 @@ class ModelRunner:
             drafter.attach(model, cache_manager, device_graphs=device_graphs)
 
     @torch.inference_mode()
-    def submit(self, plan: BatchPlan) -> SubmittedForward:
-        """Reserve and run ``plan``. Every request in it must be active."""
+    def submit(
+        self, plan: BatchPlan, previous: SubmittedForward | None = None
+    ) -> SubmittedForward:
+        """Reserve and run ``plan``. Every request in it must be active.
+
+        ``previous`` is the forward still in flight, if any. Outputs that the host
+        has yet to read are taken from its samples on the device.
+        """
         started_at = perf_counter()
         stream = None
         event = None
@@ -133,12 +143,26 @@ class ModelRunner:
         positions: list[int] = []
         sample_states: list[RequestState] = []
         sample_rows: list[int] = []
+        # Where this forward's inputs are rows of the previous one's samples.
+        unread_rows: list[int] = []
+        unread_offsets: list[int] = []
+        previous_rows: dict[str, int] = {}
+        if previous is not None:
+            previous_rows = {
+                request_id: row
+                for row, request_id in enumerate(previous.sample_request_ids)
+            }
         offset = 0
         for item in plan.work:
             state = item.state
             cursor = state.cache.cached_seq_len
-            # Drafts are not known on the host, only the token before them.
-            token_ids += state.known_tokens(cursor, cursor + item.token_count)
+            if state.has_unread_output:
+                token_ids.append(0)
+                unread_rows.append(previous_rows[state.request_id])
+                unread_offsets.append(offset)
+            else:
+                # Drafts are not known on the host, only the token before them.
+                token_ids += state.known_tokens(cursor, cursor + item.token_count)
             positions += range(cursor, cursor + item.token_count)
             if item.sample:
                 sample_states.append(state)
@@ -151,9 +175,16 @@ class ModelRunner:
         sampling_inputs = upload_sampling_inputs(
             sample_states, self.device, decode_tokens
         )
-        input_ids = upload(token_ids, self.device)
+        if unread_rows and unread_rows == list(range(len(token_ids))):
+            input_ids = previous.sampled_tokens[: len(token_ids)]
+        else:
+            input_ids = upload(token_ids, self.device)
+            if unread_rows:
+                rows, offsets = upload([unread_rows, unread_offsets], self.device)
+                input_ids[offsets] = previous.sampled_tokens[rows]
         position_ids = upload(positions, self.device)
         decode_run: DecodeRun | None = None
+        sampled_tokens: Tensor | None = None
         sample_buffer: Tensor | None = None
         sample_request_ids = tuple(state.request_id for state in sample_states)
         error: BaseException | None = None
@@ -235,6 +266,7 @@ class ModelRunner:
             execution_timer=execution_timer,
             num_drafts=num_drafts,
             decode_run=decode_run,
+            sampled_tokens=sampled_tokens,
         )
 
     @torch.inference_mode()

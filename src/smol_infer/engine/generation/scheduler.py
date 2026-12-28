@@ -4,6 +4,7 @@ import logging
 from bisect import bisect_left, insort
 from collections import deque
 from collections.abc import Sequence
+from copy import copy
 
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
@@ -154,38 +155,38 @@ class Scheduler:
         self._unfit_until = 1
         state.status = RequestStatus.CANCELLED
 
+    def plan_ahead(self) -> BatchPlan | None:
+        """Plan the forward after one whose outputs the host cannot read yet.
+
+        Returns ``None`` if there is nothing to run, or if blocks are too scarce to
+        plan without evicting. An evicted request needs all its tokens to be known.
+        """
+        selector = copy(self._selector)
+        work = self._select_work()
+        runnable = self._make_room(work, evict=False)
+        if not work or len(runnable) < len(work):
+            # The round will be planned again, and must not count as two turns.
+            self._selector = selector
+            return None
+        return BatchPlan(self._kind(work), tuple(work))
+
     def plan_round(self) -> tuple[BatchPlan, ...]:
         """Plan one round whose blocks are all free, evicting if necessary.
 
         Evicting releases blocks, so no forward may be in flight.
         """
-        ready_prefill = [
-            state
-            for state in self._active.values()
-            if state.status == RequestStatus.ACTIVE
-            and state.cache is not None
-            and state.is_prefilling
-        ]
-        ready_decode = [
-            state
-            for state in self._active.values()
-            if state.status == RequestStatus.ACTIVE
-            and state.cache is not None
-            and not state.is_prefilling
-            and len(state.output_token_ids) < state.max_new_tokens
-        ]
-        if not ready_prefill and not ready_decode:
+        selected = self._select_work()
+        if not selected:
             return ()
-        if self.cache_manager.prefix_caching:
-            ready_prefill = self._share_prefixes(ready_prefill)
-
-        work = self._make_room(self._selector.select(ready_decode, ready_prefill))
+        work = self._make_room(selected)
         if not work:
             # Everything selected is waiting for blocks held by older requests.
             # The oldest can always run, because it may evict all the others.
             oldest = min(self._active.values(), key=lambda state: state._sequence)
             work = self._make_room(
-                self._selector.select_alone(oldest, decode_ready=bool(ready_decode))
+                self._selector.select_alone(
+                    oldest, decode_ready=bool(self._ready_decoders())
+                )
             )
 
         if not self._selector.is_split:
@@ -200,9 +201,36 @@ class Scheduler:
             plans.append(BatchPlan(ForwardKind.PREFILL, prefill_work))
         return tuple(plans)
 
+    def _ready_decoders(self) -> list[RequestState]:
+        return [
+            state
+            for state in self._active.values()
+            if state.status == RequestStatus.ACTIVE
+            and state.cache is not None
+            and not state.is_prefilling
+            and state.num_sampled < state.max_new_tokens
+        ]
+
+    def _select_work(self) -> list[WorkItem]:
+        """Choose a round's work, without checking that the cache has room."""
+        ready_prefill = [
+            state
+            for state in self._active.values()
+            if state.status == RequestStatus.ACTIVE
+            and state.cache is not None
+            and state.is_prefilling
+        ]
+        ready_decode = self._ready_decoders()
+        if not ready_prefill and not ready_decode:
+            return []
+        if self.cache_manager.prefix_caching:
+            ready_prefill = self._share_prefixes(ready_prefill)
+        return self._selector.select(ready_decode, ready_prefill)
+
     def commit(self, item: WorkItem, num_tokens: int | None = None) -> None:
         """Record that ``item`` ran successfully, publishing its finished blocks.
 
+        It may still be running if only later forwards on its stream use the cache.
         ``num_tokens`` is how many of its tokens to keep, by default all.
         """
         cache = item.state.cache
@@ -271,7 +299,7 @@ class Scheduler:
             range(stop), True, lo=start + 1, key=lambda i: ours[i] != theirs[i]
         )
 
-    def _make_room(self, work: list[WorkItem]) -> list[WorkItem]:
+    def _make_room(self, work: list[WorkItem], evict: bool = True) -> list[WorkItem]:
         """Drop items without blocks, after evicting requests younger than each.
 
         A dropped request keeps its cache and waits. That is cheaper than
@@ -298,7 +326,7 @@ class Scheduler:
             needed = manager.additional_blocks(state.cache, item.token_count)
             while any(need > available for need, available in zip(needed, free)):
                 youngest = max(self._active.values(), key=lambda s: s._sequence)
-                if youngest is state:
+                if youngest is state or not evict:
                     break
                 self._evict(youngest)
                 # Blocks it shared with other requests are still in use.

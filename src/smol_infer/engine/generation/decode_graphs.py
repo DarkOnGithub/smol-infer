@@ -87,7 +87,7 @@ class DecodeGraphs:
     A small model's decode step is limited by the host launching thousands of
     operations. A graph launches them all at once, but fixes every shape and
     address, so there is one per :data:`DecodeShape`. Graphs share a memory pool,
-    which is safe because only one forward is in flight.
+    which is safe because forwards run in order on one stream.
 
     A shape is recorded the second time it occurs, since one seen once, such as
     while a batch drains, would not repay the extra launch. With ``record`` off,
