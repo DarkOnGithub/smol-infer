@@ -16,7 +16,7 @@ from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.metadata import CacheMetadata
 from smol_infer.engine.generation.decode_graphs import DecodeGraphs, DecodeRun
 from smol_infer.engine.generation.drafting import (
-    MTPDrafter,
+    Drafter,
     can_record,
     decode_forward,
 )
@@ -102,7 +102,7 @@ class ModelRunner:
         *,
         record_timing: bool = False,
         device_graphs: bool = True,
-        drafter: MTPDrafter | None = None,
+        drafter: Drafter | None = None,
     ) -> None:
         self.model = model
         self.cache_manager = cache_manager

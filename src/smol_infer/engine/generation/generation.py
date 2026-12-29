@@ -10,7 +10,7 @@ from time import perf_counter
 from smol_infer.config.sampling_params import GREEDY, SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
-from smol_infer.engine.generation.drafting import MTPDrafter
+from smol_infer.engine.generation.drafting import Drafter
 from smol_infer.engine.generation.records import TokenOutput
 from smol_infer.engine.generation.request import (
     BatchPlan,
@@ -51,7 +51,7 @@ class GenerationEngine:
         *,
         telemetry: Telemetry | None = None,
         device_graphs: bool = True,
-        drafter: MTPDrafter | None = None,
+        drafter: Drafter | None = None,
         overlap: bool = True,
     ) -> None:
         self.model = model

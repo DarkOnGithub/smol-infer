@@ -56,6 +56,10 @@ class BaseModel(nn.Module, ABC):
         """
         raise NotImplementedError
 
+    def compute_mtp_logits(self, hidden_states: Tensor) -> Tensor:
+        """Project the states that ``forward_mtp`` returns into logits."""
+        return self.compute_logits(hidden_states)
+
     def gguf_sources(self, file: GGUFFile) -> dict[str, GGUFSource]:
         """Return where each parameter comes from in a GGUF file.
 
@@ -75,7 +79,8 @@ class BaseModel(nn.Module, ABC):
         """Return ``[tokens, hidden]`` states for packed ``[tokens]`` inputs.
 
         The pack holds the new tokens of every request in reservation order;
-        positions are absolute within each request.
+        positions are absolute within each request. Only this model interprets the
+        rows, which may hold more than ``compute_logits`` needs if it drafts.
         """
         raise NotImplementedError
 

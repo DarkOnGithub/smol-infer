@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+from typing import Protocol
 
 import torch
 from torch import Tensor
@@ -64,7 +65,55 @@ def _mtp_decode_forward(
     (hidden_states,) = _mtp_forward(
         model, input_ids, positions, context, previous_hidden
     )
-    return model.compute_logits(hidden_states), hidden_states
+    return model.compute_mtp_logits(hidden_states), hidden_states
+
+
+class Drafter(Protocol):
+    """Guesses tokens for the engine's model to verify.
+
+    The engine calls ``attach`` once, then ``draft`` before and ``follow`` after the
+    model's forwards, and ``accept`` once their results are known. Wrong guesses cost
+    time but never change the output. ``RequestState.draft`` is the drafter's own, and
+    is reset when a request loses its cache.
+    """
+
+    num_tokens: int
+
+    def attach(
+        self, model: BaseModel, cache_manager: CacheManager, *, device_graphs: bool
+    ) -> None:
+        """Prepare to draft for ``model``, whose requests use ``cache_manager``."""
+
+    def draft(
+        self,
+        states: Sequence[RequestState],
+        last_tokens: Tensor,
+        sampling: SamplingInputs | None,
+    ) -> Tensor:
+        """Return ``[requests, num_tokens]`` guesses, without waiting for them.
+
+        ``last_tokens`` are the newest known tokens, which the target has not
+        processed. ``sampling`` has ``num_tokens + 1`` rows per request. Drafting
+        with the same random numbers as the target makes agreement likelier.
+        """
+        ...
+
+    def follow(
+        self,
+        work: Sequence[WorkItem],
+        input_ids: Tensor,
+        positions: Tensor,
+        metadata: Sequence[CacheMetadata],
+        hidden_states: Tensor,
+    ) -> None:
+        """Take what the drafter needs from a forward of the target.
+
+        The target's results are not known yet. ``hidden_states`` may end with
+        padding rows, and are only valid during this call.
+        """
+
+    def accept(self, state: RequestState, num_tokens: int) -> None:
+        """Learn how many tokens of the last forward the target committed."""
 
 
 @dataclass(slots=True)
@@ -86,10 +135,6 @@ class MTPDrafter:
     blocks covers them too. Slot ``i`` holds token ``i`` with the hidden state
     before it, and therefore depends on no later token.
 
-    The engine attaches a drafter to its model, then calls ``draft`` before and
-    ``follow`` after the model's forwards, and ``accept`` once their results are
-    known. Wrong guesses cost time but never change the output.
-
     Load the target with ``load_model(..., mtp=True)``.
     """
 
@@ -101,9 +146,10 @@ class MTPDrafter:
     def attach(
         self, model: BaseModel, cache_manager: CacheManager, *, device_graphs: bool
     ) -> None:
-        """Prepare to draft for ``model``, whose requests use ``cache_manager``."""
         if model.mtp is None:
             raise ValueError("MTP drafting needs a model loaded with its MTP head")
+        if getattr(model.mtp, "reads_target_cache", False):
+            raise ValueError("assistant models draft with AssistantDrafter")
         self.model = model
         self.cache_manager = cache_manager
         self.device = next(model.parameters()).device
@@ -121,12 +167,6 @@ class MTPDrafter:
         last_tokens: Tensor,
         sampling: SamplingInputs | None,
     ) -> Tensor:
-        """Return ``[requests, num_tokens]`` guesses, without waiting for them.
-
-        ``last_tokens`` are the newest known tokens, which the target has not
-        processed. ``sampling`` has ``num_tokens + 1`` rows per request. Drafting
-        with the same random numbers as the target makes agreement likelier.
-        """
         hidden_states = torch.stack([state.draft.last for state in states])
         drafts: list[Tensor] = []
         token_ids = last_tokens
@@ -153,9 +193,7 @@ class MTPDrafter:
     ) -> None:
         """Store the head's entries for these tokens from true hidden states.
 
-        This replaces those that ``draft`` wrote from the head's own guesses. The
-        target's results are not known yet. ``hidden_states`` may end with padding
-        rows, and are only valid during this call.
+        This replaces those that ``draft`` wrote from the head's own guesses.
         """
         starts = [0]
         for item in work:
@@ -183,7 +221,6 @@ class MTPDrafter:
             item.state.draft.pending = last
 
     def accept(self, state: RequestState, num_tokens: int) -> None:
-        """Learn how many tokens of the last forward the target committed."""
         pending = state.draft.pending
         state.draft.last = pending[min(num_tokens, len(pending)) - 1]
         state.draft.pending = None
