@@ -52,6 +52,16 @@ def _supported_architectures() -> dict[str, str]:
 
 _ARCHITECTURES = _supported_architectures()
 
+# Tensors that the ``gguf`` package has no name for, by architecture.
+_EXTRA_NAMES = {
+    "gemma4": {
+        r"model\.layers\.(\d+)\.router\.scale": r"blk.\1.ffn_gate_inp.scale",
+        r"model\.layers\.(\d+)\.router\.per_expert_scale": (
+            r"blk.\1.ffn_down_exps.scale"
+        ),
+    }
+}
+
 
 def gguf_architecture(model_type: str) -> str:
     """Return llama.cpp's name for the architecture of an HF text model.
@@ -130,6 +140,13 @@ def _mapping_sources(
     return sources
 
 
+def _extra_name(architecture: str, parameter: str) -> str | None:
+    for pattern, replacement in _EXTRA_NAMES.get(architecture, {}).items():
+        if match := re.fullmatch(pattern, parameter):
+            return match.expand(replacement)
+    return None
+
+
 def _process(processor: TensorProcessor, name: str, weights: Any) -> Any:
     # GPT-2's processor also stores its output head in ``parsed_parameters``.
     return processor.process(
@@ -156,7 +173,12 @@ def _processor_sources(
     for parameter in model.state_dict():
         name = names.get_name(parameter, try_suffixes=(".weight", ".bias"))
         if name is None:
+            name = _extra_name(architecture, parameter)
+        if name is None:
             continue
+        if name not in file.tensors and f"{name}.weight" in file.tensors:
+            # Files add this to parameters that are not called weights.
+            name = f"{name}.weight"
         sources[parameter] = GGUFSource(name)
         if name in file.tensors:
             # Processors return the tensors that they do not convert as they are.

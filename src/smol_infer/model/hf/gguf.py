@@ -7,16 +7,21 @@ from typing import Any
 import torch
 from torch import nn
 from transformers import AutoModelForCausalLM, PreTrainedConfig, PreTrainedModel
+from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
 
 from smol_infer.components.quantized import tied_head
 from smol_infer.model.gguf import GGUFFile, load_gguf_weights
+from smol_infer.model.hf.adapter.gemma4 import use_expert_kernel
 from smol_infer.model.hf.gguf_sources import gguf_architecture, hf_gguf_sources
 
 
-def _rebuild_rotary(model: nn.Module, device: torch.device) -> None:
-    """Recompute rotary frequencies, the only state that GGUF files leave out."""
+def _rebuild_buffers(model: nn.Module, device: torch.device) -> None:
+    """Recompute what GGUF files leave out: rotary frequencies, embedding scales."""
     for name, module in list(model.named_modules()):
         config: Any = getattr(module, "config", None)
+        scale: Any = getattr(module, "scalar_embed_scale", None)
+        if scale is not None:
+            module.embed_scale = torch.tensor(scale, device=device)
         if "RotaryEmbedding" in type(module).__name__ and config is not None:
             model.set_submodule(name, type(module)(config).to(device))
     missing = [name for name, buffer in model.named_buffers() if buffer.is_meta]
@@ -57,5 +62,8 @@ def load_hf_gguf(
     load_gguf_weights(model, file, sources, device, dtype, quantized_linear)
     if tied:
         model.lm_head = tied_head(model.get_input_embeddings())
-    _rebuild_rotary(model, device)
+    _rebuild_buffers(model, device)
+    for module in model.modules():
+        if isinstance(module, Gemma4TextExperts):
+            use_expert_kernel(module)
     return model.eval()

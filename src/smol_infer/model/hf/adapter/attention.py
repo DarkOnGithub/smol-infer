@@ -24,8 +24,16 @@ class PagedLayer(CacheLayerMixin, EngineLayer):
 
     is_sliding = False
 
-    def __init__(self, probed: DynamicLayer, modules: Iterable[nn.Module]) -> None:
-        """Take shapes from a used cache layer and serve the block's ``modules``."""
+    def __init__(
+        self,
+        probed: DynamicLayer,
+        modules: Iterable[nn.Module],
+        window: int | None = None,
+    ) -> None:
+        """Take shapes from a used cache layer and serve the block's ``modules``.
+
+        With a ``window``, tokens see only that many, including themselves.
+        """
         super().__init__()
         self.spec = CacheSpec(
             tensors=tuple(
@@ -33,7 +41,10 @@ class PagedLayer(CacheLayerMixin, EngineLayer):
                 TensorSpec(name, (tensor.shape[1], tensor.shape[3]), tensor.dtype)
                 for name, tensor in (("key", probed.keys), ("value", probed.values))
             ),
-            retention=CacheRetention.FULL,
+            retention=(
+                CacheRetention.FULL if window is None else CacheRetention.SLIDING
+            ),
+            metadata={} if window is None else {"window": window},
         )
         for module in modules:
             module.smol_infer_layer = self
