@@ -4,6 +4,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+# Registers its kernels.
+import smol_infer.kernels.convolution  # noqa: F401
 from smol_infer.components.mixins.attention_mixin import (
     AttentionMixin,
     CacheRetention,
@@ -43,7 +45,7 @@ class GatedDeltaMixer:
             tensors=(
                 TensorSpec(
                     "conv_state",
-                    (conv.in_channels, conv.kernel_size[0] - 1),
+                    (conv.kernel_size[0] - 1, conv.in_channels),
                     # Projections may be quantized, but the convolution never is.
                     conv.weight.dtype,
                 ),
@@ -71,9 +73,13 @@ class GatedDeltaMixer:
         return cache.run_recurrent(layer, self._scan, qkv, a, b, decode=self._decode)
 
     def _convolve(self, conv_input: Tensor) -> Tensor:
-        # Not the module's own forward, because Hugging Face's pads its input.
-        weight = self.module.conv1d.weight
-        return F.silu(F.conv1d(conv_input, weight, groups=weight.shape[0]))
+        """Turn ``[rows, taps - 1 + time, channels]`` into ``[rows, time, channels]``."""
+        # Keeping channels last avoids transposing every prompt twice.
+        taps = self.module.conv1d.weight.squeeze(1).float()
+        kernel = use_kernel(
+            "causal_convolution", conv_input.device.type, dtype=conv_input.dtype
+        )
+        return F.silu(kernel(conv_input, taps))
 
     def _split_heads(self, qkv: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         key_size = self.num_key_heads * self.key_head_dim
@@ -97,21 +103,16 @@ class GatedDeltaMixer:
     ) -> Tensor:
         """Mix a few ``[rows, time, ...]`` tokens into each row's cached states."""
         conv_states, recurrent_states = states
-        conv_input = torch.cat(
-            (conv_states.index_select(0, read_slots), qkv.transpose(1, 2)), dim=-1
-        )
-        # The next convolution starts with the last inputs before each length.
-        last = lengths[:, None] + torch.arange(
-            conv_states.shape[-1], device=lengths.device
-        )
-        conv_states.index_copy_(
-            0,
-            write_slots,
-            conv_input.gather(2, last[:, None].expand(-1, conv_input.shape[1], -1)),
-        )
-        # The kernel needs the features of each token to be contiguous.
-        mixed = self._convolve(conv_input).transpose(1, 2).contiguous()
-        q, k, v = self._split_heads(mixed)
+        conv_input = torch.cat((conv_states.index_select(0, read_slots), qkv), dim=1)
+        if qkv.shape[1] == 1:
+            last_inputs = conv_input[:, 1:]
+        else:
+            # The next convolution starts with the last inputs before each length.
+            steps = torch.arange(conv_states.shape[1], device=lengths.device)
+            last = (lengths[:, None] + steps)[..., None]
+            last_inputs = conv_input.take_along_dim(last, dim=1)
+        conv_states.index_copy_(0, write_slots, last_inputs)
+        q, k, v = self._split_heads(self._convolve(conv_input))
         decode = use_kernel("gated_delta_decode", v.device.type, dtype=v.dtype)
         return decode(
             recurrent_states,
@@ -132,8 +133,8 @@ class GatedDeltaMixer:
     ) -> tuple[Tensor, States]:
         """Mix ``[rows, time, ...]`` inputs over time, continuing from ``states``."""
         conv_state, recurrent_state = states
-        conv_input = torch.cat((conv_state, qkv.transpose(1, 2)), dim=-1)
-        q, k, v = self._split_heads(self._convolve(conv_input).transpose(1, 2))
+        conv_input = torch.cat((conv_state, qkv), dim=1)
+        q, k, v = self._split_heads(self._convolve(conv_input))
         a = a.float() + self.module.dt_bias.float()
         log_decay = -self.module.A_log.float().exp() * F.softplus(a)
         beta = b.float().sigmoid()
@@ -149,4 +150,4 @@ class GatedDeltaMixer:
             output_final_state=True,
         )
         # The next chunk's convolution starts with this chunk's last inputs.
-        return output, (conv_input[..., qkv.shape[1] :], recurrent_state)
+        return output, (conv_input[:, qkv.shape[1] :], recurrent_state)
