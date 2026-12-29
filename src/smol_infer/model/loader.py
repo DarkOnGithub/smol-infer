@@ -1,24 +1,31 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import transformers
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from torch import Tensor
-from transformers import AutoConfig, PreTrainedConfig
+from transformers import AutoConfig, PreTrainedConfig, PreTrainedModel
 
 from smol_infer.config.engine_config import EngineConfig
 from smol_infer.model.base_model import BaseModel
 from smol_infer.model.gguf import GGUFFile, find_gguf, load_gguf_weights
 from smol_infer.model.hf import TransformersModel
+from smol_infer.model.hf.adapter.gemma4_assistant import load_assistant
 from smol_infer.model.hf.gguf import load_hf_gguf
+from smol_infer.model.hf.inkling2_weights import load_inkling2, load_inkling2_head
 from smol_infer.model.hf.mtp import load_mtp
+from smol_infer.model.hf.qwen4_weights import load_qwen4, load_qwen4_mtp
 from smol_infer.model.registry import is_registered, resolve_model
 
 type Implementation = Literal["auto", "native", "transformers"]
+
+# Checkpoints that Transformers can only load unpacked, or entirely onto the GPU.
+_HF_LOADERS = {"inkling2_loop": load_inkling2, "qwen4_moe": load_qwen4}
+_HF_MTP_LOADERS = {"inkling2_loop": load_inkling2_head, "qwen4_moe": load_qwen4_mtp}
 
 
 def load_model(
@@ -28,7 +35,7 @@ def load_model(
     implementation: Implementation = "auto",
     gguf: str | Path | None = None,
     quantized_linear: str | None = None,
-    mtp: bool = False,
+    mtp: bool | str = False,
 ) -> BaseModel:
     """Load a Hugging Face checkpoint, from the hub or a local path.
 
@@ -43,16 +50,18 @@ def load_model(
     ``quantized_linear`` names the kernel variant that multiplies them. On CUDA,
     ``triton_int8`` speeds up long prompts by rounding activations to int8.
 
-    ``mtp`` also loads the multi-token prediction head, for :class:`MTPDrafter`.
-    Through Hugging Face, it must have a single full-attention layer and cannot come
-    from a GGUF file. Many GGUF files leave it out anyway.
+    ``mtp`` also loads the drafting head, for :func:`create_drafter`. Through Hugging
+    Face, a multi-token prediction head must have a single layer, with full attention
+    or that of Qwen 4, and cannot come from a GGUF file. Many leave it out anyway.
+    Inkling 2 has a head of its own. For Gemma 4 this loads the assistant model:
+    ``model_id`` plus ``-assistant``, or the hub ID or local path given as ``mtp``.
     """
     config = AutoConfig.from_pretrained(model_id)
     native = implementation == "native" or (
         implementation == "auto" and is_registered(config)
     )
     if native:
-        model = _build_empty(config, mtp)
+        model = _build_empty(config, bool(mtp))
         if gguf is None:
             return _load_native(model, model_id, torch.device(device), dtype)
         file = GGUFFile(find_gguf(gguf))
@@ -62,16 +71,48 @@ def load_model(
         )
         return model.eval()
     if gguf is not None:
-        if mtp:
+        is_gemma = config.model_type in ("gemma4", "gemma4_text")
+        if mtp and not is_gemma:
             raise ValueError("loading an MTP head from GGUF needs a native model")
         file = GGUFFile(find_gguf(gguf))
         hf_model = load_hf_gguf(
             config, file, torch.device(device), dtype, quantized_linear
         )
-        return TransformersModel(hf_model)
+        if not mtp:
+            return TransformersModel(hf_model)
+        # Assistants are models of their own, small enough to stay unquantized.
+        assistant_id = mtp if isinstance(mtp, str) else None
+        assistant = load_assistant(model_id, device, dtype, assistant_id)
+        return TransformersModel(hf_model, assistant)
+    if load := _HF_LOADERS.get(config.model_type):
+        load_head = _HF_MTP_LOADERS.get(config.model_type)
+        if mtp and load_head is None:
+            raise ValueError(f"no MTP head is supported for {config.model_type}")
+        hf_model = load(model_id, config, torch.device(device), dtype)
+        head: Any = load_head(model_id, hf_model) if mtp and load_head else None
+        return TransformersModel(hf_model, head)
     model_type = getattr(transformers, config.architectures[0])
-    model = model_type.from_pretrained(model_id, dtype=dtype).to(device)
-    return TransformersModel(model, load_mtp(model) if mtp else None)
+    model = model_type.from_pretrained(model_id, dtype=dtype)
+    _drop_other_modalities(model)
+    model = model.to(device)
+    if not mtp:
+        return TransformersModel(model)
+    if config.model_type in ("gemma4", "gemma4_text"):
+        assistant_id = mtp if isinstance(mtp, str) else None
+        assistant = load_assistant(model_id, device, dtype, assistant_id)
+        return TransformersModel(model, assistant)
+    return TransformersModel(model, load_mtp(model))
+
+
+def _drop_other_modalities(model: PreTrainedModel) -> None:
+    """Free the image and audio parts of a multimodal model, which only gets text."""
+    decoder = model.get_decoder()
+    wrapper = model.base_model
+    if wrapper is decoder:
+        return
+    for name, module in list(wrapper.named_children()):
+        if module is not decoder:
+            setattr(wrapper, name, None)
 
 
 def _build_empty(config: PreTrainedConfig, mtp: bool) -> BaseModel:
