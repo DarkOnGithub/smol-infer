@@ -15,6 +15,7 @@ from smol_infer.engine.generation.records import TokenOutput
 from smol_infer.engine.generation.request import (
     BatchPlan,
     RequestState,
+    RequestStats,
     RequestStatus,
 )
 from smol_infer.engine.generation.runner import ModelRunner, SubmittedForward
@@ -155,7 +156,7 @@ class GenerationEngine:
             max_new_tokens=max_new_tokens,
             stop_token_ids=stop_ids,
             status=RequestStatus.WAITING,
-            arrived_at=perf_counter(),
+            stats=RequestStats(arrived_at=perf_counter()),
             output_token_ids=[],
             sampling=sampling,
             cache_breakpoints=breakpoints,
@@ -305,8 +306,8 @@ class GenerationEngine:
             state.has_unread_output = False
             tokens = new_tokens.get(state.request_id, [])
             if num_drafts:
-                state.drafted_tokens += num_drafts
-                state.accepted_tokens += len(tokens) - 1
+                state.stats.drafted_tokens += num_drafts
+                state.stats.accepted_tokens += len(tokens) - 1
                 # The last new token has not been processed, but the one before
                 # the drafts has.
                 counts[index] = len(tokens)
@@ -351,7 +352,7 @@ class GenerationEngine:
         for token_id in tokens:
             timestamp = perf_counter()
             state.output_token_ids.append(token_id)
-            state.output_timestamps.append(timestamp)
+            state.stats.output_timestamps.append(timestamp)
             emitted.append(TokenOutput(state.request_id, token_id, timestamp))
             if (
                 token_id in state.stop_token_ids

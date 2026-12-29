@@ -346,8 +346,8 @@ class Scheduler:
         cached_seq_len = state.cache.cached_seq_len
         self._release_cache(state)
         state.prefill_length = len(state.prompt_token_ids) + len(state.output_token_ids)
-        state.evictions += 1
-        state.recomputed_tokens += cached_seq_len
+        state.stats.evictions += 1
+        state.stats.recomputed_tokens += cached_seq_len
         state._evicted_seq_len = cached_seq_len
         state.status = RequestStatus.WAITING
         insort(self._waiting, state, key=lambda waiting: waiting._sequence)
@@ -391,14 +391,14 @@ class Scheduler:
         self._active[state.request_id] = state
         for group, amount in enumerate(needed):
             free[group] -= amount
-        if state.admitted_at is not None:
+        if state.stats.admitted_at is not None:
             logger.debug("readmitted request %s", state.request_id)
             return
-        state.admitted_at = now
+        state.stats.admitted_at = now
         logger.debug(
             "admitted request %s after %.1f ms",
             state.request_id,
-            (now - state.arrived_at) * 1000,
+            (now - state.stats.arrived_at) * 1000,
         )
 
     def _reuse_prefix(self, state: RequestState) -> bool:
@@ -409,8 +409,8 @@ class Scheduler:
             self.cache_manager.match_prefix(state.cache, self._reusable_hashes(state))
         }
         current = state.cache.cached_seq_len
-        state.prefix_hit_tokens += current - previous
-        state.recomputed_tokens -= max(
+        state.stats.prefix_hit_tokens += current - previous
+        state.stats.recomputed_tokens -= max(
             0, min(current, state._evicted_seq_len) - previous
         )
         return current > previous

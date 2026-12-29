@@ -24,26 +24,13 @@ class ForwardKind(str, Enum):
 
 
 @dataclass(slots=True)
-class RequestState:
-    request_id: str
-    prompt_token_ids: tuple[int, ...]
-    max_new_tokens: int
-    stop_token_ids: frozenset[int]
-    status: RequestStatus
+class RequestStats:
+    """Measurements of one request, which never affect scheduling or output."""
+
     arrived_at: float
-    output_token_ids: list[int]
-    # Whether one more output was sampled, but has not reached the host yet.
-    has_unread_output: bool = False
-    sampling: SamplingParams = GREEDY
-    # Prompt lengths where the caller expects other prompts to diverge.
-    cache_breakpoints: tuple[int, ...] = ()
-    cache: RequestCache | None = None
+    # First admission; readmission after an eviction does not change it.
     admitted_at: float | None = None
     output_timestamps: list[float] = field(default_factory=list)
-    rejection_reason: str | None = None
-    # Known tokens to process before the next sample. Eviction adds the tokens
-    # generated so far, which are recomputed as if they were prompt.
-    prefill_length: int = field(init=False)
     evictions: int = 0
     # Cached tokens lost to evictions, minus those later found in the prefix
     # cache; the rest are processed again.
@@ -53,6 +40,27 @@ class RequestState:
     # Tokens the drafter proposed, and how many of them the model agreed with.
     drafted_tokens: int = 0
     accepted_tokens: int = 0
+
+
+@dataclass(slots=True)
+class RequestState:
+    request_id: str
+    prompt_token_ids: tuple[int, ...]
+    max_new_tokens: int
+    stop_token_ids: frozenset[int]
+    status: RequestStatus
+    stats: RequestStats
+    output_token_ids: list[int]
+    # Whether one more output was sampled, but has not reached the host yet.
+    has_unread_output: bool = False
+    sampling: SamplingParams = GREEDY
+    # Prompt lengths where the caller expects other prompts to diverge.
+    cache_breakpoints: tuple[int, ...] = ()
+    cache: RequestCache | None = None
+    rejection_reason: str | None = None
+    # Known tokens to process before the next sample. Eviction adds the tokens
+    # generated so far, which are recomputed as if they were prompt.
+    prefill_length: int = field(init=False)
     # Whatever the engine's drafter keeps for this request.
     draft: Any = field(default=None, repr=False)
     # One chained hash per known full block; stays empty without prefix caching.
