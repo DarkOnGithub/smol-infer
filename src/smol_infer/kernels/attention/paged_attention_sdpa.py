@@ -53,6 +53,8 @@ class _SDPADecode(PagedAttention):
             self.query_len - 1, -1, -1, device=device
         )
         mask = (positions < visible[..., None])[:, None]
+        if self.spec.window is not None:
+            mask &= (positions >= visible[..., None] - self.spec.window)[:, None]
         self._mask = mask if self._mask is None else self._mask.copy_(mask)
 
     @profiled("paged_attention.sdpa.run")
@@ -118,10 +120,15 @@ class SDPAPagedAttention(PagedAttention):
             # One query sees everything, and a whole prompt is plainly causal;
             # neither needs a mask, which would rule out faster SDPA kernels.
             mask = None
-            is_causal = 1 < query_len == seq_len
-            if 1 < query_len < seq_len:
+            window = self.spec.window
+            slides = window is not None and seq_len > window
+            is_causal = 1 < query_len == seq_len and not slides
+            if slides or 1 < query_len < seq_len:
                 positions = torch.arange(seq_len, device=device)
-                mask = positions <= positions[seq_len - query_len :, None]
+                queries = positions[seq_len - query_len :, None]
+                mask = positions <= queries
+                if slides:
+                    mask &= positions > queries - window
             self._requests.append((seq_len, upload(blocks, device), mask, is_causal))
 
     def fixed_decode(

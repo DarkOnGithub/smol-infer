@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import copy
 from itertools import accumulate, chain
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -62,9 +63,6 @@ class FlashInferPagedAttention(PagedAttention):
     pads_histories = False
 
     def __init__(self, spec: PagedAttentionSpec) -> None:
-        # Importing FlashInfer takes seconds; only pay for it when it is used.
-        import flashinfer
-
         self.spec = spec
         self._workspace = torch.empty(
             _WORKSPACE_BYTES, dtype=torch.uint8, device=spec.device
@@ -74,8 +72,15 @@ class FlashInferPagedAttention(PagedAttention):
         self._fixed_plans = torch.empty(
             _FIXED_PLAN_BYTES, dtype=torch.uint8, device=spec.device
         )
-        self._wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            self._workspace, "NHD"
+        self._wrapper = self._create_wrapper()
+
+    def _create_wrapper(self, **options: Any) -> Any:
+        """Create the FlashInfer object that plans and runs, on our workspace."""
+        # Importing FlashInfer takes seconds; only pay for it when it is used.
+        import flashinfer
+
+        return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self._workspace, "NHD", **options
         )
 
     @profiled("paged_attention.flashinfer.plan")
@@ -94,6 +99,8 @@ class FlashInferPagedAttention(PagedAttention):
             spec.head_dim,
             spec.block_size,
             causal=True,
+            # FlashInfer counts the tokens before the query's own.
+            window_left=-1 if spec.window is None else spec.window - 1,
             q_data_type=spec.dtype,
             kv_data_type=spec.dtype,
             sm_scale=spec.scale,
@@ -107,15 +114,11 @@ class FlashInferPagedAttention(PagedAttention):
     def fixed_decode(
         self, batch_size: int, query_len: int, max_blocks: int
     ) -> PagedAttention:
-        import flashinfer
-
         def buffer(size: int) -> Tensor:
             return torch.empty(size, dtype=torch.int32, device=self.spec.device)
 
         fixed = copy(self)
-        fixed._wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            self._workspace,
-            "NHD",
+        fixed._wrapper = self._create_wrapper(
             use_cuda_graph=True,
             qo_indptr_buf=buffer(batch_size + 1),
             paged_kv_indptr_buf=buffer(batch_size + 1),

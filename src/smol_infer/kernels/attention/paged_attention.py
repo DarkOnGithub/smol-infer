@@ -13,7 +13,8 @@ class PagedAttentionSpec:
     """Shape, storage, and scaling shared by every layer using one executor.
 
     ``num_heads`` must be a multiple of ``num_kv_heads``. ``dtype`` applies to
-    queries and caches. ``scale`` defaults to ``head_dim**-0.5``.
+    queries and caches. ``scale`` defaults to ``head_dim**-0.5``. With a
+    ``window``, a query sees its own token and the ``window - 1`` before it.
     """
 
     num_heads: int
@@ -23,6 +24,7 @@ class PagedAttentionSpec:
     dtype: torch.dtype
     device: torch.device
     scale: float | None = None
+    window: int | None = None
 
 
 class PagedAttention(ABC):
@@ -34,6 +36,7 @@ class PagedAttention(ABC):
     replaces the previous one.
     """
 
+    spec: PagedAttentionSpec
     # Whether decoding costs more with a higher ``max_blocks``, because histories
     # are padded to it. Otherwise it only sizes a buffer.
     pads_histories: bool
