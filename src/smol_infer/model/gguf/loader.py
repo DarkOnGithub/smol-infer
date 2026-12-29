@@ -11,7 +11,7 @@ import torch
 from huggingface_hub import hf_hub_download
 from torch import Tensor, nn
 
-from smol_infer.components.quantized import install_weight
+from smol_infer.components.quantized import install_experts, install_weight
 from smol_infer.kernels.quantized import QuantizedWeight, pack_weight
 from smol_infer.model.gguf.blocks import (
     BLOCK_TYPES,
@@ -111,7 +111,9 @@ def _read_quantized(
     source: GGUFSource,
     device: torch.device,
 ) -> QuantizedWeight:
-    rows, columns = tensor.shape
+    """Pack a matrix, or the rows of all matrices in a stack."""
+    *stacked, columns = tensor.shape
+    rows = prod(stacked)
     row_bytes = columns // block.block_weights * block.block_bytes
     data = file.read(tensor, rows * row_bytes).view(rows, row_bytes)
     order = source.rows if source.rows is not None else torch.arange(rows)
@@ -148,9 +150,10 @@ def load_gguf_weights(
 ) -> None:
     """Fill ``model``, built on the meta device, from a GGUF file.
 
-    ``sources`` maps parameter names, and may name others too. Dense
-    tensors are converted to ``dtype``, and quantized ones go through
-    :func:`install_weight`, with ``quantized_linear`` as their kernel variant.
+    ``sources`` maps the names of parameters and of buffers that the file has, and
+    may name others too. Dense tensors are converted to ``dtype``. Quantized ones go
+    through :func:`install_weight`, with ``quantized_linear`` as their kernel
+    variant, or through :func:`install_experts` if they have three dimensions.
 
     Raises:
         ValueError: If a parameter has no source, or the file lacks its tensor or
@@ -159,23 +162,34 @@ def load_gguf_weights(
     unmapped = [name for name, _ in model.named_parameters() if name not in sources]
     if unmapped:
         raise ValueError(f"No GGUF source for {', '.join(unmapped)}")
-    sources = {name: sources[name] for name, _ in model.named_parameters()}
+    targets = dict(model.named_parameters())
+    targets |= {name: x for name, x in model.named_buffers() if name in sources}
+    sources = {name: sources[name] for name in targets}
     _check(file, sources)
-    for name, parameter in list(model.named_parameters()):
+    for name, target in targets.items():
         source = sources[name]
         tensor = file.tensors[source.name]
         block = BLOCK_TYPES.get(tensor.type_id)
         if block is not None:
             weight = _read_quantized(file, tensor, block, source, device)
-            install_weight(model, name, weight, dtype, quantized_linear)
+            if target.ndim == 3:
+                install_experts(model, name, weight)
+            else:
+                install_weight(model, name, weight, dtype, quantized_linear)
             continue
         value = _read_dense(file, tensor, source, device).to(dtype)
-        if value.shape != parameter.shape:
+        if value.shape != target.shape:
             raise ValueError(
-                f"{name!r} has shape {tuple(parameter.shape)}, but {source.name} "
+                f"{name!r} has shape {tuple(target.shape)}, but {source.name} "
                 f"gives {tuple(value.shape)}"
             )
         # The owner may be a new layer by now, if this is a quantized layer's bias.
         path, _, attribute = name.rpartition(".")
         owner = model.get_submodule(path)
-        setattr(owner, attribute, nn.Parameter(value, requires_grad=False))
+        if isinstance(target, nn.Parameter):
+            value = nn.Parameter(value, requires_grad=False)
+        setattr(owner, attribute, value)
+    if device.type == "cuda":
+        # Packing large embeddings leaves gigabytes unused in PyTorch's pool, where
+        # streams, graphs, and other libraries cannot allocate them.
+        torch.cuda.empty_cache()

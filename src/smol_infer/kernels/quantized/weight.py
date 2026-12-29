@@ -101,6 +101,35 @@ class QuantizedWeight:
         return values.to(dtype).transpose(0, 1).flatten(1)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class QuantizedStack:
+    """Equally large matrices of a mixture of experts, as ``[experts, rows, columns]``.
+
+    ``weight`` holds the rows of all experts, one expert after another, which keeps
+    those of an expert next to each other in memory.
+    """
+
+    weight: QuantizedWeight
+    experts: int
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        weight = self.weight
+        return (self.experts, weight.rows // self.experts, weight.columns)
+
+    @property
+    def nbytes(self) -> int:
+        return self.weight.nbytes
+
+    def __getitem__(self, expert: int) -> QuantizedWeight:
+        """Copy the matrix of one expert, still quantized."""
+        rows = self.shape[1]
+        device = self.weight.codes.device
+        return self.weight.select(
+            torch.arange(expert * rows, (expert + 1) * rows, device=device)
+        )
+
+
 def pack_weight(
     codes: Tensor,
     bits: int,
