@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import gc
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +16,22 @@ if TYPE_CHECKING:
 
 # Called as ``operation(context, *inputs)`` with the inputs' real rows.
 type CacheOperation = Callable[..., Tensor | None]
+
+
+@contextmanager
+def without_garbage_collection() -> Iterator[None]:
+    """Keep the garbage collector from freeing dead engines during a recording.
+
+    Freeing the graphs of one aborts the recording. Engines are only left to the
+    collector if a caller has them in a reference cycle, such as a traceback.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def borrow(tensor: Tensor) -> Tensor:
@@ -77,15 +95,16 @@ class SegmentedGraph:
         self._num_tokens = num_tokens
         self._stream = torch.cuda.current_stream()
         self._result: Tensor | None = None
-        self._begin()
-        try:
-            output = forward()
-        except BaseException:
-            if torch.cuda.is_current_stream_capturing():
-                self._segments[-1].graph.capture_end()
-            torch.cuda.set_stream(self._stream)
-            raise
-        self._end()
+        with without_garbage_collection():
+            self._begin()
+            try:
+                output = forward()
+            except BaseException:
+                if torch.cuda.is_current_stream_capturing():
+                    self._segments[-1].graph.capture_end()
+                torch.cuda.set_stream(self._stream)
+                raise
+            self._end()
         del self._context, self._result
         return output
 

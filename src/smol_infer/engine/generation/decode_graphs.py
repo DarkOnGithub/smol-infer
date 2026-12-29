@@ -11,7 +11,7 @@ from torch import Tensor
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.context import CacheContext, DecodeShape, RecurrentCall
 from smol_infer.engine.cache.metadata import CacheMetadata, FullCacheGroupMetadata
-from smol_infer.engine.cache.segments import borrow
+from smol_infer.engine.cache.segments import borrow, without_garbage_collection
 
 # Bounds memory when batch sizes keep changing; the least recently used go first.
 MAX_GRAPHS = 32
@@ -93,8 +93,8 @@ class DecodeGraphs:
     while a batch drains, would not repay the extra launch. With ``record`` off,
     every forward launches normally.
 
-    ``forward`` must not refer to the owner of this object. The garbage collector
-    would then free its graphs, and doing so during a recording aborts that one.
+    ``forward`` must not refer to the owner of this object, which would leave dead
+    graphs and their memory to the garbage collector.
 
     This is CUDA only. ``torch.accelerator.Graph`` is the device-neutral API, but
     PyTorch (up to 2.16) does not implement it for CUDA, the only accelerator our
@@ -159,14 +159,17 @@ class DecodeGraphs:
             del self._graphs[next(iter(self._graphs))]
         graph = torch.cuda.CUDAGraph()
         # Recording does not execute, so the forward that just ran is not repeated.
-        with torch.cuda.graph(graph, pool=self._pool):
+        with without_garbage_collection(), torch.cuda.graph(graph, pool=self._pool):
             outputs = self._forward(*inputs[:2], context, *inputs[2:])
         # Holding their inputs keeps the next recording from overwriting them.
         calls = context.take_recurrent_calls()
         rewind_graph = None
         if calls:
             rewind_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(rewind_graph, pool=self._pool):
+            with (
+                without_garbage_collection(),
+                torch.cuda.graph(rewind_graph, pool=self._pool),
+            ):
                 context.rewind(calls)
         # From here on, other shapes may reuse the memory, since results are only
         # valid until the next run. Logits would otherwise add up to a lot.
