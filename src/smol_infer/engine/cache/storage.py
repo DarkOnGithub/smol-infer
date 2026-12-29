@@ -26,11 +26,11 @@ def allocate_layer_tensors(
 ) -> Mapping[str, torch.Tensor]:
     """Return one layer's uninitialized cache tensors, keyed by declared name.
 
-    FULL tensors default to ``(num_blocks, block_size, *entry_shape)`` and
-    RECURRENT tensors to ``(num_blocks, 2, *entry_shape)``. ``layout_hook`` may
+    FULL and SLIDING tensors default to ``(num_blocks, block_size, *entry_shape)``
+    and RECURRENT tensors to ``(num_blocks, 2, *entry_shape)``. ``layout_hook`` may
     pick another physical shape with the same number of entries.
     """
-    slots_per_block = block_size if spec.retention == CacheRetention.FULL else 2
+    slots_per_block = 2 if spec.retention == CacheRetention.RECURRENT else block_size
     tensors: dict[str, torch.Tensor] = {}
     for tensor_spec in spec.tensors:
         if tensor_spec.name in tensors:

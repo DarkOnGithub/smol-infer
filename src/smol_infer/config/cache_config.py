@@ -10,6 +10,10 @@ class CacheConfig:
     slots per request regardless of length. Those slots can be far larger than KV
     blocks, so match it to the engine's ``max_active_requests``.
 
+    SLIDING groups hold only the blocks that their window still reaches. Each gets
+    enough for ``max_requests`` windows while all of them process a chunk of
+    ``max_chunk_tokens``, and never more than ``num_blocks``.
+
     ``enable_prefix_caching`` lets requests reuse the cache of earlier requests
     that start with the same tokens. A recurrent state cannot be cut back to a
     shorter prefix, so models with RECURRENT groups also need saved states:
@@ -22,9 +26,10 @@ class CacheConfig:
     max_requests: int = 32
     enable_prefix_caching: bool = False
     num_state_snapshots: int = 32
+    max_chunk_tokens: int = 512
 
     def __post_init__(self) -> None:
-        for name in ("num_blocks", "block_size", "max_requests"):
+        for name in ("num_blocks", "block_size", "max_requests", "max_chunk_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")

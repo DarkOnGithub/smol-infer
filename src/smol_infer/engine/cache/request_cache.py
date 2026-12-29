@@ -7,7 +7,8 @@ class RequestCache:
     """Persistent block references and cached sequence length for one request.
 
     Block tables are indexed by cache group. A recurrent group's table is its
-    committed state slot followed by its pending one. The caller owns this
+    committed state slot followed by its pending one. A sliding group's table
+    starts at logical block ``_first_blocks[group]``. The caller owns this
     object and calls :meth:`advance` after successful execution to record tokens
     that have actually been written. Per-step slot mappings live separately in
     :class:`~smol_infer.engine.cache.metadata.CacheMetadata`; recurrent groups
@@ -21,6 +22,7 @@ class RequestCache:
         "_active",
         "_block_tables",
         "_cached_seq_len",
+        "_first_blocks",
         "_owner_token",
         "_recurrent_groups",
         "_reserved_seq_len",
@@ -30,6 +32,7 @@ class RequestCache:
     _owner_token: object
     _block_tables: tuple[tuple[int, ...], ...]
     _cached_seq_len: int
+    _first_blocks: tuple[int, ...]
     _reserved_seq_len: int
     _active: bool
     _recurrent_groups: tuple[int, ...]
@@ -44,6 +47,7 @@ class RequestCache:
     ) -> None:
         self._owner_token = owner_token
         self._block_tables = ((),) * group_count
+        self._first_blocks = (0,) * group_count
         self._cached_seq_len = 0
         self._reserved_seq_len = 0
         self._active = True

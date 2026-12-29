@@ -19,7 +19,13 @@ from smol_infer.kernels import (
     scatter_paged,
     use_kernel,
 )
+from smol_infer.kernels.attention.sparse_paged_attention import (
+    IndexGroups,
+    PoolKeys,
+    SparsePagedAttentionSpec,
+)
 
+type AttentionSpec = PagedAttentionSpec | SparsePagedAttentionSpec
 type States = tuple[Tensor, ...]
 type RecurrentStep = Callable[..., tuple[Tensor, States]]
 type RecurrentDecode = Callable[..., Tensor]
@@ -33,36 +39,40 @@ _MAX_DECODE_LENGTH = 16
 
 @dataclass(frozen=True, slots=True)
 class LayerCacheContext:
-    """Model-facing bindings for one attention layer's cache storage."""
+    """Model-facing bindings for one attention layer's cache storage.
+
+    ``window`` is the attention window of SLIDING layers.
+    """
 
     group_index: int
     tensors: Mapping[str, Tensor]
+    window: int | None = None
 
 
 class PagedExecutors:
-    """A cache manager's ``paged_attention`` executors.
+    """A cache manager's attention executors.
 
-    ``variant`` names the kernel, or is ``None`` for the default of each spec.
+    ``variant`` names the ``paged_attention`` kernel, or is ``None`` for the default
+    of each spec. Other attention kernels always use their default.
     They outlive a forward because creating one can allocate a workspace and
     compile kernels. Layers of a cache group with equal specs share one.
     """
 
     def __init__(self, variant: str | None) -> None:
         self.variant = variant
-        self._executors: dict[tuple[int, PagedAttentionSpec], PagedAttention] = {}
+        self._executors: dict[tuple[str, int, AttentionSpec], PagedAttention] = {}
 
     @property
     def pads_histories(self) -> bool:
         """Whether any executor created so far pads recorded decodes."""
         return any(executor.pads_histories for executor in self._executors.values())
 
-    def get(self, group_index: int, spec: PagedAttentionSpec) -> PagedAttention:
-        executor = self._executors.get((group_index, spec))
+    def get(self, kernel: str, group_index: int, spec: AttentionSpec) -> PagedAttention:
+        executor = self._executors.get((kernel, group_index, spec))
         if executor is None:
-            factory = use_kernel(
-                "paged_attention", spec.device.type, self.variant, spec.dtype
-            )
-            executor = self._executors[group_index, spec] = factory(spec)
+            variant = self.variant if kernel == "paged_attention" else None
+            factory = use_kernel(kernel, spec.device.type, variant, spec.dtype)
+            executor = self._executors[kernel, group_index, spec] = factory(spec)
         return executor
 
 
@@ -104,9 +114,15 @@ class _PlannedAttention:
         self.executor = executor
 
     def load(self, metadata: Sequence[CacheMetadata]) -> None:
+        groups = [item.group_metadata[self.group_index] for item in metadata]
+        block_size = self.executor.spec.block_size
         self.executor.plan(
-            [item.group_metadata[self.group_index].block_table for item in metadata],
-            [item.total_seq_len for item in metadata],
+            [group.block_table for group in groups],
+            # Histories start at the first block that a sliding window still holds.
+            [
+                item.total_seq_len - group.first_block * block_size
+                for item, group in zip(metadata, groups)
+            ],
             [item.num_new_tokens for item in metadata],
         )
 
@@ -272,7 +288,8 @@ class CacheContext:
 
         Inputs are ``[tokens, heads, dim]``; keys and values may have fewer
         heads. Returns the shape of ``query``. ``scale`` defaults to
-        ``dim**-0.5``. The layer must declare FULL tensors ``key`` and ``value``.
+        ``dim**-0.5``. The layer must declare FULL or SLIDING tensors ``key`` and
+        ``value``.
         """
         self.write_kv(layer, key, value)
         return self.run_attention(layer, query, scale)
@@ -306,11 +323,138 @@ class CacheContext:
             lambda context, query: context._run_attention(layer, query, scale), query
         )
 
+    def run_block_attention(
+        self, layer: AttentionMixin, query: Tensor, scale: float | None = None
+    ) -> Tensor:
+        """Like :meth:`run_attention`, but all queries of a request see each other."""
+        if self.recorder is None:
+            return self._run_block_attention(layer, query, scale)
+        return self.recorder.run(
+            lambda context, query: context._run_block_attention(layer, query, scale),
+            query,
+        )
+
+    def run_biased_attention(
+        self,
+        layer: AttentionMixin,
+        query: Tensor,
+        bias: Tensor,
+        sink: Tensor,
+        scale: float | None = None,
+    ) -> Tensor:
+        """Like :meth:`run_attention`, with logits that depend on distance.
+
+        ``bias`` is ``[tokens, heads, extent]`` and adds ``bias[..., d]`` to the
+        logit of the token ``d`` before the query's own, and nothing from ``extent``
+        on. ``sink`` is ``[tokens, heads]``, the logit of an extra zero value.
+        """
+        if self.recorder is None:
+            return self._run_biased_attention(layer, query, bias, sink, scale)
+        return self.recorder.run(
+            lambda context, *inputs: context._run_biased_attention(
+                layer, *inputs, scale
+            ),
+            query,
+            bias,
+            sink,
+        )
+
+    def attend_sparse(
+        self,
+        layer: AttentionMixin,
+        groups: IndexGroups,
+        pool: PoolKeys,
+        *inputs: Tensor,
+    ) -> Tensor:
+        """Like :meth:`attend`, but only to groups of tokens that score highest.
+
+        ``inputs`` are packed: query, key, value, gate, index query, index key, and
+        then further inputs of ``pool``. The layer must also declare a FULL tensor
+        ``index_key``. The output is multiplied by ``sigmoid(gate)``.
+        """
+        if self.recorder is None:
+            return self._attend_sparse(layer, groups, pool, *inputs)
+        return self.recorder.run(
+            lambda context, *inputs: context._attend_sparse(
+                layer, groups, pool, *inputs
+            ),
+            *inputs,
+        )
+
+    def _attend_sparse(
+        self,
+        layer: AttentionMixin,
+        groups: IndexGroups,
+        pool: PoolKeys,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        gate: Tensor,
+        index_query: Tensor,
+        index_key: Tensor,
+        *pool_inputs: Tensor,
+    ) -> Tensor:
+        self._write_kv(layer, key, value)
+        cache = self.get_layer_cache(layer)
+        key_cache, index_cache = cache.tensors["key"], cache.tensors["index_key"]
+        spec = SparsePagedAttentionSpec(
+            num_heads=query.shape[1],
+            num_kv_heads=key_cache.shape[2],
+            head_dim=key_cache.shape[3],
+            block_size=key_cache.shape[1],
+            dtype=key_cache.dtype,
+            device=key_cache.device,
+            groups=groups,
+        )
+        executor = self._plan("sparse_paged_attention", cache.group_index, spec)
+        executor.write_index(index_cache, index_key, pool, *pool_inputs)
+        return executor.run(
+            query, gate, index_query, key_cache, cache.tensors["value"], index_cache
+        )
+
+    def _plan(self, kernel: str, group: int, spec: AttentionSpec) -> PagedAttention:
+        """Return the executor for ``spec``, planned for this forward."""
+
+        def create() -> _PlannedAttention:
+            executor = self.executors.get(kernel, group, spec)
+            if self.decode_shape is not None:
+                executor = executor.fixed_decode(*self.decode_shape)
+            return _PlannedAttention(group, executor)
+
+        return self._share((kernel, group, spec), create).executor
+
     def _run_attention(
         self, layer: AttentionMixin, query: Tensor, scale: float | None
     ) -> Tensor:
+        return self._attend_with("paged_attention", layer, scale, query)
+
+    def _run_block_attention(
+        self, layer: AttentionMixin, query: Tensor, scale: float | None
+    ) -> Tensor:
+        return self._attend_with("block_paged_attention", layer, scale, query)
+
+    def _run_biased_attention(
+        self,
+        layer: AttentionMixin,
+        query: Tensor,
+        bias: Tensor,
+        sink: Tensor,
+        scale: float | None,
+    ) -> Tensor:
+        return self._attend_with(
+            "biased_paged_attention", layer, scale, query, bias, sink
+        )
+
+    def _attend_with(
+        self,
+        kernel: str,
+        layer: AttentionMixin,
+        scale: float | None,
+        query: Tensor,
+        *extra: Tensor,
+    ) -> Tensor:
+        """Run ``kernel``, passing it ``extra`` after the query and caches."""
         cache = self.get_layer_cache(layer)
-        group = cache.group_index
         key_cache = cache.tensors["key"]
         spec = PagedAttentionSpec(
             num_heads=query.shape[1],
@@ -320,16 +464,11 @@ class CacheContext:
             dtype=key_cache.dtype,
             device=key_cache.device,
             scale=scale,
+            window=cache.window,
         )
 
-        def create() -> _PlannedAttention:
-            executor = self.executors.get(group, spec)
-            if self.decode_shape is not None:
-                executor = executor.fixed_decode(*self.decode_shape)
-            return _PlannedAttention(group, executor)
-
-        planned = self._share(("attention", group, spec), create)
-        return planned.executor.run(query, key_cache, cache.tensors["value"])
+        executor = self._plan(kernel, cache.group_index, spec)
+        return executor.run(query, key_cache, cache.tensors["value"], *extra)
 
     def run_recurrent(
         self,

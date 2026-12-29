@@ -7,10 +7,15 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True, slots=True)
 class FullCacheGroupMetadata:
-    """Token-page coordinates for one full-attention cache group."""
+    """Token-page coordinates for one full or sliding attention cache group.
+
+    ``block_table`` starts at the request's logical block ``first_block``. Earlier
+    blocks have left a sliding window and are gone.
+    """
 
     block_table: tuple[int, ...]
     slot_mapping: tuple[int, ...]
+    first_block: int = 0
 
 
 @dataclass(frozen=True, slots=True)

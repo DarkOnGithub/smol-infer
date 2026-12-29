@@ -75,6 +75,10 @@ class BlockAllocator:
     def is_referenced(self, block: int) -> bool:
         return self._ref_counts[block] > 0
 
+    def is_last_reference(self, block: int) -> bool:
+        """Whether releasing ``block`` once would make it available."""
+        return self._ref_counts[block] == 1
+
     def is_exclusive(self, block: int) -> bool:
         """Whether the only holder of ``block`` may overwrite it.
 

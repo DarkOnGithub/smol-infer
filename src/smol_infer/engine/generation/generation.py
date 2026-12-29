@@ -63,6 +63,15 @@ class GenerationEngine:
         decode_budget = min(config.max_round_tokens - 1, config.max_forward_tokens)
         if self._num_drafts and decode_budget < 1 + self._num_drafts:
             raise ValueError("scheduler token limits leave no room for drafts")
+        chunk = min(config.prefill_chunk_size, config.max_forward_tokens)
+        if (
+            cache_manager.has_sliding_groups
+            and chunk > cache_manager.config.max_chunk_tokens
+        ):
+            raise ValueError(
+                f"prefill chunks of {chunk} tokens exceed the cache's "
+                f"max_chunk_tokens ({cache_manager.config.max_chunk_tokens})"
+            )
         self.scheduler = Scheduler(cache_manager, config, self._num_drafts)
         self.runner = ModelRunner(
             model,

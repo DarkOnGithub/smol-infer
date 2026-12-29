@@ -33,9 +33,11 @@ logger = logging.getLogger(__name__)
 
 
 class CacheManager:
-    """Preallocate per-layer storage and manage FULL and RECURRENT cache state.
+    """Preallocate per-layer storage and manage each request's cache state.
 
     Grouping uses only ``CacheSpec.grouping_key`` and is performed once.
+    SLIDING layers name their window in ``CacheSpec.metadata``. They work like FULL
+    ones, except that reserving first drops the blocks no later token can see.
     ``layout_hook(spec, default_shape)`` optionally selects a backend's physical
     shape, preserving the number of entries but allowing any axis order. FULL
     tensors default to ``(num_blocks, block_size, *spec.shape)``; RECURRENT
@@ -73,6 +75,8 @@ class CacheManager:
         self._allocators: list[BlockAllocator] = []
         self._group_keys: list[tuple] = []
         self._group_retentions: list[CacheRetention] = []
+        # Attention windows of SLIDING groups, None for others.
+        self._group_windows: list[int | None] = []
         self._group_layers: list[list[AttentionMixin]] = []
         self._layer_groups: dict[int, int] = {}
         self._cache_tensors: dict[int, Mapping[str, torch.Tensor]] = {}
@@ -85,22 +89,24 @@ class CacheManager:
             if layer_id in self._layer_groups:
                 continue
             spec = layer.get_cache_specs()
-            if spec.retention not in (CacheRetention.FULL, CacheRetention.RECURRENT):
-                raise NotImplementedError(
-                    "Only FULL and RECURRENT retention are supported"
-                )
             key = spec.grouping_key
             if key not in key_to_group:
                 key_to_group[key] = len(self._allocators)
                 self._group_keys.append(key)
                 self._group_retentions.append(spec.retention)
                 self._group_layers.append([])
-                capacities.append(
-                    2 * self._num_state_pairs(config)
-                    if spec.retention == CacheRetention.RECURRENT
-                    else config.num_blocks
-                )
-                self._allocators.append(BlockAllocator(capacities[-1]))
+                window = None
+                capacity = config.num_blocks
+                if spec.retention == CacheRetention.RECURRENT:
+                    capacity = 2 * self._num_state_pairs(config)
+                elif spec.retention == CacheRetention.SLIDING:
+                    window = spec.metadata["window"]
+                    capacity = min(
+                        capacity, config.max_requests * self._window_blocks(window)
+                    )
+                self._group_windows.append(window)
+                capacities.append(capacity)
+                self._allocators.append(BlockAllocator(capacity))
             group_index = key_to_group[key]
 
             self._cache_tensors[layer_id] = allocate_layer_tensors(
@@ -108,7 +114,7 @@ class CacheManager:
                 (
                     self._num_state_pairs(config)
                     if spec.retention == CacheRetention.RECURRENT
-                    else config.num_blocks
+                    else capacities[group_index]
                 ),
                 config.block_size,
                 device,
@@ -119,7 +125,11 @@ class CacheManager:
 
         self._layer_caches = MappingProxyType(
             {
-                layer_id: LayerCacheContext(self._layer_groups[layer_id], tensors)
+                layer_id: LayerCacheContext(
+                    self._layer_groups[layer_id],
+                    tensors,
+                    self._group_windows[self._layer_groups[layer_id]],
+                )
                 for layer_id, tensors in self._cache_tensors.items()
             }
         )
@@ -149,6 +159,19 @@ class CacheManager:
             return config.max_requests
         return config.max_requests + (config.num_state_snapshots + 1) // 2
 
+    def _window_blocks(self, window: int) -> int:
+        """Most blocks a request holds in a SLIDING group, during its longest chunk."""
+        tokens = window - 1 + self.config.max_chunk_tokens
+        # The first and last blocks can both be partly used.
+        return (tokens + self.config.block_size - 2) // self.config.block_size + 1
+
+    def _first_visible_block(self, group: int, cached_seq_len: int) -> int:
+        """First logical block that tokens from ``cached_seq_len`` on can see."""
+        window = self._group_windows[group]
+        if window is None:
+            return 0
+        return max(0, cached_seq_len - window + 1) // self.config.block_size
+
     @property
     def needs_state_snapshots(self) -> bool:
         """Whether prefix hits require recurrent state saved at their end."""
@@ -157,6 +180,10 @@ class CacheManager:
     @property
     def has_recurrent_groups(self) -> bool:
         return bool(self._recurrent_groups)
+
+    @property
+    def has_sliding_groups(self) -> bool:
+        return CacheRetention.SLIDING in self._group_retentions
 
     @property
     def pads_histories(self) -> bool:
@@ -196,32 +223,57 @@ class CacheManager:
         if type(max_seq_len) is not int or max_seq_len < 0:
             raise ValueError("max_seq_len must be a nonnegative integer")
         return tuple(
-            self._required_block_count(retention, max_seq_len)
-            for retention in self._group_retentions
+            self._required_block_count(group, max_seq_len)
+            for group in range(self.group_count)
         )
 
     def additional_blocks(
         self, request_cache: RequestCache, num_new_tokens: int
     ) -> tuple[int, ...]:
-        """Return the per-group blocks ``reserve`` would allocate.
+        """Return the blocks per group that adding tokens takes from those available.
 
-        Blocks left over from a failed forward count as already held.
+        Blocks left over from a failed forward count as already held. SLIDING groups
+        subtract the blocks that ``reserve`` frees first, and assume that tokens are
+        added in chunks of at most ``max_chunk_tokens``.
         """
         total_seq_len = request_cache.cached_seq_len + num_new_tokens
-        return tuple(
-            max(0, self._required_block_count(retention, total_seq_len) - len(table))
-            for retention, table in zip(
-                self._group_retentions, request_cache.block_tables
-            )
-        )
-
-    def _required_block_count(
-        self, retention: CacheRetention, total_seq_len: int
-    ) -> int:
-        if retention == CacheRetention.FULL:
+        counts: list[int] = []
+        for group, table in enumerate(request_cache.block_tables):
+            window = self._group_windows[group]
+            if window is None:
+                required = self._required_block_count(group, total_seq_len)
+                counts.append(max(0, required - len(table)))
+                continue
+            dropped = self._dropped_blocks(request_cache, group)
+            held = len(table) - len(dropped)
             block_size = self.config.block_size
-            return (total_seq_len + block_size - 1) // block_size
-        return 2 if total_seq_len > 0 else 0
+            end = (total_seq_len + block_size - 1) // block_size
+            first = request_cache._first_blocks[group] + len(dropped)
+            required = min(end - first, self._window_blocks(window))
+            freed = self._count_freed(group, dropped)
+            counts.append(max(0, required - held - freed))
+        return tuple(counts)
+
+    def _dropped_blocks(
+        self, request_cache: RequestCache, group: int
+    ) -> tuple[int, ...]:
+        """Blocks that the request's next tokens can no longer see."""
+        first = self._first_visible_block(group, request_cache.cached_seq_len)
+        count = first - request_cache._first_blocks[group]
+        return request_cache.block_tables[group][: max(0, count)]
+
+    def _count_freed(self, group: int, blocks: Sequence[int]) -> int:
+        """How many of a request's ``blocks`` nobody else holds."""
+        allocator = self._allocators[group]
+        return sum(allocator.is_last_reference(block) for block in blocks)
+
+    def _required_block_count(self, group: int, total_seq_len: int) -> int:
+        if self._group_retentions[group] == CacheRetention.RECURRENT:
+            return 2 if total_seq_len > 0 else 0
+        block_size = self.config.block_size
+        blocks = (total_seq_len + block_size - 1) // block_size
+        window = self._group_windows[group]
+        return blocks if window is None else min(blocks, self._window_blocks(window))
 
     def get_cache_tensors(self, layer: AttentionMixin) -> Mapping[str, torch.Tensor]:
         """Return the layer's preallocated tensors by their declared names."""
@@ -255,10 +307,10 @@ class CacheManager:
             for retention, group_metadata in zip(
                 self._group_retentions, reservation.group_metadata
             ):
-                if retention == CacheRetention.FULL and not isinstance(
+                if retention != CacheRetention.RECURRENT and not isinstance(
                     group_metadata, FullCacheGroupMetadata
                 ):
-                    raise ValueError("full cache group metadata has the wrong type")
+                    raise ValueError("token cache group metadata has the wrong type")
                 if retention == CacheRetention.RECURRENT and not isinstance(
                     group_metadata, RecurrentCacheGroupMetadata
                 ):
@@ -308,18 +360,35 @@ class CacheManager:
         depth, full_depth = self._match_depth(block_hashes, start)
         if depth > start:
             tables: list[tuple[int, ...]] = []
-            for allocator, retention, table in zip(
-                self._allocators, self._group_retentions, request_cache.block_tables
+            first_blocks: list[int] = []
+            for group, (allocator, table) in enumerate(
+                zip(self._allocators, request_cache.block_tables)
             ):
-                # A recurrent state summarizes the whole prefix, so one is enough.
-                kept = start if retention == CacheRetention.FULL else 0
-                first = start if retention == CacheRetention.FULL else depth - 1
+                if self._group_retentions[group] == CacheRetention.RECURRENT:
+                    # A state summarizes the whole prefix, so one is enough.
+                    kept: tuple[int, ...] = ()
+                    dropped = table
+                    first = depth - 1
+                    first_blocks.append(0)
+                else:
+                    held_from = request_cache._first_blocks[group]
+                    visible = max(
+                        held_from, self._first_visible_block(group, depth * block_size)
+                    )
+                    kept = table[visible - held_from : max(start, visible) - held_from]
+                    dropped = (
+                        table[: visible - held_from]
+                        + table[max(start, visible) - held_from :]
+                    )
+                    first = max(start, visible)
+                    first_blocks.append(visible)
                 matched = tuple(map(allocator.lookup, block_hashes[first:depth]))
                 for block in matched:
                     allocator.acquire(block)
-                allocator.release(reversed(table[kept:]))
-                tables.append(table[:kept] + matched)
+                allocator.release(reversed(dropped))
+                tables.append(kept + matched)
             request_cache._block_tables = tuple(tables)
+            request_cache._first_blocks = tuple(first_blocks)
             request_cache._cached_seq_len = depth * block_size
             request_cache._reserved_seq_len = request_cache._cached_seq_len
         return full_depth * block_size
@@ -343,11 +412,33 @@ class CacheManager:
         ):
             full_depth += 1
         depth = full_depth
-        while depth > start and any(
-            allocator.lookup(block_hashes[depth - 1]) is None for allocator in recurrent
-        ):
-            depth -= 1
+        while depth > start:
+            if any(
+                allocator.lookup(block_hashes[depth - 1]) is None
+                for allocator in recurrent
+            ):
+                depth -= 1
+                continue
+            missing = self._last_missing_block(block_hashes, start, depth)
+            if missing is None:
+                break
+            # Every longer prefix up to ``depth`` would need that block too.
+            depth = missing
         return depth, full_depth
+
+    def _last_missing_block(
+        self, block_hashes: Sequence[bytes], start: int, depth: int
+    ) -> int | None:
+        """Find a block that SLIDING groups need to continue after ``depth`` blocks."""
+        for group, window in enumerate(self._group_windows):
+            if window is None:
+                continue
+            lookup = self._allocators[group].lookup
+            first = self._first_visible_block(group, depth * self.config.block_size)
+            for index in range(depth - 1, max(start, first) - 1, -1):
+                if lookup(block_hashes[index]) is None:
+                    return index
+        return None
 
     def admission_blocks(
         self, seq_len: int, block_hashes: Sequence[bytes]
@@ -357,6 +448,7 @@ class CacheManager:
         Like ``capacity_bound``, minus the prefix blocks that other requests hold.
         Matched blocks nobody holds still count, since using them takes capacity.
         Saved recurrent states do too: each request soon needs two slots of its own.
+        So do SLIDING groups, whose window soon moves past the shared blocks.
         """
         bound = list(self.capacity_bound(seq_len))
         depth, _ = self._match_depth(block_hashes, 0)
@@ -398,9 +490,10 @@ class CacheManager:
             zip(self._allocators, self._group_retentions)
         ):
             table = tables[group]
-            if retention == CacheRetention.FULL:
+            if retention != CacheRetention.RECURRENT:
+                first = request_cache._first_blocks[group]
                 for index in range(first_new_block, num_full_blocks):
-                    allocator.publish(table[index], block_hashes[index])
+                    allocator.publish(table[index - first], block_hashes[index])
                 continue
             committed, previous = table
             if not allocator.is_exclusive(previous):
@@ -450,6 +543,10 @@ class CacheManager:
         ``uncommitted`` continues from that many tokens which earlier forwards
         already wrote past the committed length, such as drafts. Recurrent states
         then advance within the pending buffer, so the committed one survives.
+
+        SLIDING groups first give up blocks that no token from the committed length
+        on can see. A forward still running may read them: whoever gets them next
+        writes them on the same stream, after it.
         """
         if type(num_new_tokens) is not int or num_new_tokens < 0:
             raise ValueError("num_new_tokens must be a nonnegative integer")
@@ -458,37 +555,48 @@ class CacheManager:
         previous_seq_len = request_cache.cached_seq_len + uncommitted
         total_seq_len = previous_seq_len + num_new_tokens
         block_size = self.config.block_size
-        previous_tables = request_cache.block_tables
-        additional_counts = self.additional_blocks(
-            request_cache, uncommitted + num_new_tokens
+        all_dropped = [
+            self._dropped_blocks(request_cache, group)
+            for group in range(self.group_count)
+        ]
+        first_blocks = tuple(
+            first + len(dropped)
+            for first, dropped in zip(request_cache._first_blocks, all_dropped)
         )
-        for allocator, count in zip(self._allocators, additional_counts):
-            if not allocator.can_allocate(count):
+        counts: list[int] = []
+        for group, dropped in enumerate(all_dropped):
+            held = len(request_cache.block_tables[group]) - len(dropped)
+            if self._group_retentions[group] == CacheRetention.RECURRENT:
+                required = self._required_block_count(group, total_seq_len)
+            else:
+                end = (total_seq_len + block_size - 1) // block_size
+                required = end - first_blocks[group]
+            counts.append(max(0, required - held))
+            available = self._allocators[group].num_available_blocks
+            if counts[-1] > available + self._count_freed(group, dropped):
                 raise MemoryError("Insufficient free cache blocks")
 
-        tables = tuple(
-            table if count == 0 else table + tuple(allocator.allocate(count))
-            for allocator, table, count in zip(
-                self._allocators, previous_tables, additional_counts
-            )
-        )
-        slots = tuple(
-            (
-                tuple(
-                    table[position // block_size] * block_size + position % block_size
+        tables: list[tuple[int, ...]] = []
+        for allocator, table, dropped, count in zip(
+            self._allocators, request_cache.block_tables, all_dropped, counts
+        ):
+            if dropped:
+                allocator.release(reversed(dropped))
+                table = table[len(dropped) :]
+            tables.append(table + tuple(allocator.allocate(count)) if count else table)
+        group_metadata: list[CacheGroupMetadata] = []
+        for retention, table, first in zip(
+            self._group_retentions, tables, first_blocks
+        ):
+            if retention != CacheRetention.RECURRENT:
+                slot_mapping = tuple(
+                    table[position // block_size - first] * block_size
+                    + position % block_size
                     for position in range(previous_seq_len, total_seq_len)
                 )
-                if retention == CacheRetention.FULL
-                else ()
-            )
-            for retention, table in zip(self._group_retentions, tables)
-        )
-        group_metadata: list[CacheGroupMetadata] = []
-        for retention, table, slot_mapping in zip(
-            self._group_retentions, tables, slots
-        ):
-            if retention == CacheRetention.FULL:
-                group_metadata.append(FullCacheGroupMetadata(table, slot_mapping))
+                group_metadata.append(
+                    FullCacheGroupMetadata(table, slot_mapping, first)
+                )
                 continue
 
             state_slots = None
@@ -497,9 +605,29 @@ class CacheManager:
                 state_slots = (pending if uncommitted else committed, pending)
             group_metadata.append(RecurrentCacheGroupMetadata(state_slots))
 
-        request_cache._block_tables = tables
+        request_cache._block_tables = tuple(tables)
+        request_cache._first_blocks = first_blocks
         request_cache._reserved_seq_len = total_seq_len
         return CacheMetadata(previous_seq_len, num_new_tokens, tuple(group_metadata))
+
+    def peek(self, request_cache: RequestCache) -> CacheMetadata:
+        """Describe a query at the last committed token, which must exist.
+
+        It only reads: attention sees the committed history, nothing is reserved,
+        and the forward must not write to the cache.
+        """
+        self._validate_request_cache(request_cache)
+        groups: list[CacheGroupMetadata] = []
+        for retention, table, first in zip(
+            self._group_retentions,
+            request_cache.block_tables,
+            request_cache._first_blocks,
+        ):
+            if retention == CacheRetention.RECURRENT:
+                groups.append(RecurrentCacheGroupMetadata((table[0], table[0])))
+            else:
+                groups.append(FullCacheGroupMetadata(table, (), first))
+        return CacheMetadata(request_cache.cached_seq_len - 1, 1, tuple(groups))
 
     def release(self, request_cache: RequestCache) -> None:
         """Drop block references after the caller ensures GPU work has completed.
@@ -513,6 +641,7 @@ class CacheManager:
             # they should be reclaimed sooner.
             allocator.release(reversed(blocks))
         request_cache._block_tables = ((),) * self.group_count
+        request_cache._first_blocks = (0,) * self.group_count
         request_cache._cached_seq_len = 0
         request_cache._reserved_seq_len = 0
         request_cache._active = False
