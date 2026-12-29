@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -12,6 +13,8 @@ from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.context import CacheContext, DecodeShape, RecurrentCall
 from smol_infer.engine.cache.metadata import CacheMetadata, FullCacheGroupMetadata
 from smol_infer.engine.cache.segments import borrow, without_garbage_collection
+
+logger = logging.getLogger(__name__)
 
 # Bounds memory when batch sizes keep changing; the least recently used go first.
 MAX_GRAPHS = 32
@@ -156,7 +159,10 @@ class DecodeGraphs:
         self, shape: DecodeShape, context: CacheContext, inputs: tuple[Tensor, ...]
     ) -> None:
         if len(self._graphs) >= MAX_GRAPHS:
-            del self._graphs[next(iter(self._graphs))]
+            evicted = next(iter(self._graphs))
+            del self._graphs[evicted]
+            logger.debug("evicted decode graph for shape %s", evicted)
+        logger.debug("recording decode graph for shape %s", shape)
         graph = torch.cuda.CUDAGraph()
         # Recording does not execute, so the forward that just ran is not repeated.
         with without_garbage_collection(), torch.cuda.graph(graph, pool=self._pool):

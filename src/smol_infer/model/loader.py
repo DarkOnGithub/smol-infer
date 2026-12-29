@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,6 +21,8 @@ from smol_infer.model.hf.inkling2_weights import load_inkling2, load_inkling2_he
 from smol_infer.model.hf.mtp import load_mtp
 from smol_infer.model.hf.qwen4_weights import load_qwen4, load_qwen4_mtp
 from smol_infer.model.registry import is_registered, resolve_model
+
+logger = logging.getLogger(__name__)
 
 type Implementation = Literal["auto", "native", "transformers"]
 
@@ -59,6 +62,11 @@ def load_model(
     config = AutoConfig.from_pretrained(model_id)
     native = implementation == "native" or (
         implementation == "auto" and is_registered(config)
+    )
+    logger.debug(
+        "loading %s with the %s implementation",
+        model_id,
+        "native" if native else "Transformers",
     )
     if native:
         model = _build_empty(config, bool(mtp))

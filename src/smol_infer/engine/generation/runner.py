@@ -109,6 +109,12 @@ class ModelRunner:
         self.device = next(model.parameters()).device
         self.record_timing = record_timing
         record = can_record(model, device_graphs)
+        if device_graphs and not record:
+            logger.debug(
+                "device graphs unavailable on %s; model supports them: %s",
+                self.device.type,
+                model.supports_device_graphs,
+            )
         self.decode_graphs = DecodeGraphs(
             partial(decode_forward, model), cache_manager, record=record
         )
