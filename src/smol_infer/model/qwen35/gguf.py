@@ -77,6 +77,42 @@ def _attention_sources(block: str) -> dict[str, GGUFSource]:
     }
 
 
+def _layer_sources(
+    block: str, mixer_name: str, mixer: dict[str, GGUFSource]
+) -> dict[str, GGUFSource]:
+    return {f"{mixer_name}.{name}": source for name, source in mixer.items()} | {
+        "input_layernorm.weight": GGUFSource(
+            f"{block}.attn_norm.weight", transform=_undo_shift
+        ),
+        "post_attention_layernorm.weight": GGUFSource(
+            f"{block}.post_attention_norm.weight", transform=_undo_shift
+        ),
+        "mlp.gate_proj.weight": GGUFSource(f"{block}.ffn_gate.weight"),
+        "mlp.up_proj.weight": GGUFSource(f"{block}.ffn_up.weight"),
+        "mlp.down_proj.weight": GGUFSource(f"{block}.ffn_down.weight"),
+    }
+
+
+def qwen35_mtp_gguf_sources(config: Any, root: str) -> dict[str, GGUFSource]:
+    """Return the sources of the MTP head, stored as the block after the last.
+
+    Many files leave it out.
+    """
+    block = f"blk.{len(config.layer_types)}"
+    layer = _layer_sources(block, "self_attn", _attention_sources(block))
+    sources = {f"{root}.layers.0.{name}": source for name, source in layer.items()}
+    sources[f"{root}.fc.weight"] = GGUFSource(f"{block}.nextn.eh_proj.weight")
+    for ours, theirs in (
+        ("pre_fc_norm_embedding", "enorm"),
+        ("pre_fc_norm_hidden", "hnorm"),
+        ("norm", "shared_head_norm"),
+    ):
+        sources[f"{root}.{ours}.weight"] = GGUFSource(
+            f"{block}.nextn.{theirs}.weight", transform=_undo_shift
+        )
+    return sources
+
+
 def qwen35_gguf_sources(
     config: Any, file: GGUFFile, root: str
 ) -> dict[str, GGUFSource]:
@@ -99,17 +135,6 @@ def qwen35_gguf_sources(
             mixer_name, mixer = "linear_attn", _delta_net_sources(config, block, file)
         else:
             mixer_name, mixer = "self_attn", _attention_sources(block)
-        parts = {f"{mixer_name}.{name}": source for name, source in mixer.items()}
-        parts |= {
-            "input_layernorm.weight": GGUFSource(
-                f"{block}.attn_norm.weight", transform=_undo_shift
-            ),
-            "post_attention_layernorm.weight": GGUFSource(
-                f"{block}.post_attention_norm.weight", transform=_undo_shift
-            ),
-            "mlp.gate_proj.weight": GGUFSource(f"{block}.ffn_gate.weight"),
-            "mlp.up_proj.weight": GGUFSource(f"{block}.ffn_up.weight"),
-            "mlp.down_proj.weight": GGUFSource(f"{block}.ffn_down.weight"),
-        }
+        parts = _layer_sources(block, mixer_name, mixer)
         sources |= {f"{root}.layers.{index}.{x}": y for x, y in parts.items()}
     return sources

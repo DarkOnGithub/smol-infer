@@ -2,19 +2,23 @@ from __future__ import annotations
 
 from typing import Any
 
+import torch
 from torch import Tensor, nn
 
 from smol_infer.components import use_component
 from smol_infer.components.base_component import join_prefix
 from smol_infer.components.embedding import TokenEmbedding
-from smol_infer.components.rotary import rotary_embedding
+from smol_infer.components.rotary import Rotary, rotary_embedding
 from smol_infer.config.engine_config import EngineConfig
 from smol_infer.config.utils import get_config_value, get_int_config
 from smol_infer.engine.cache.context import CacheContext
 from smol_infer.model.base_model import BaseModel
 from smol_infer.model.forward_context import ForwardContext
 from smol_infer.model.gguf import GGUFFile, GGUFSource
-from smol_infer.model.qwen35.gguf import qwen35_gguf_sources
+from smol_infer.model.qwen35.gguf import (
+    qwen35_gguf_sources,
+    qwen35_mtp_gguf_sources,
+)
 from smol_infer.model.registry import register_model
 
 
@@ -111,14 +115,71 @@ class Qwen35LanguageModel(nn.Module):
             eps=float(get_config_value(config, "rms_norm_eps", 1e-6)),
         )
 
+    def rotary(self, positions: Tensor, dtype: torch.dtype) -> Rotary:
+        if self.rope_factor != 1.0:
+            positions = positions / self.rope_factor
+        return rotary_embedding(positions, self.rotary_dim, self.rope_theta, dtype)
+
     def forward(
         self, input_ids: Tensor, positions: Tensor, cache: CacheContext
     ) -> Tensor:
         hidden_states = self.embed_tokens(input_ids)
-        if self.rope_factor != 1.0:
-            positions = positions / self.rope_factor
-        rotary = rotary_embedding(
-            positions, self.rotary_dim, self.rope_theta, hidden_states.dtype
+        rotary = self.rotary(positions, hidden_states.dtype)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, rotary, cache)
+        return self.norm(hidden_states)
+
+
+class Qwen35MTP(nn.Module):
+    """Multi-token prediction head: one attention layer over fused inputs."""
+
+    def __init__(self, config: Any, prefix: str) -> None:
+        super().__init__()
+        if get_int_config(config, "mtp_num_hidden_layers", 0) != 1:
+            raise ValueError("Qwen3.5 MTP needs a checkpoint with one MTP layer")
+        self.hidden_size = get_int_config(config, "hidden_size")
+        engine_config = EngineConfig(model_config=config)
+        eps = float(get_config_value(config, "rms_norm_eps", 1e-6))
+
+        def norm(name: str) -> nn.Module:
+            return use_component(
+                "zero_centered_rms_norm",
+                config=engine_config,
+                prefix=join_prefix(prefix, name),
+                normalized_size=self.hidden_size,
+                eps=eps,
+            )
+
+        self.pre_fc_norm_embedding = norm("pre_fc_norm_embedding")
+        self.pre_fc_norm_hidden = norm("pre_fc_norm_hidden")
+        self.fc = nn.Linear(2 * self.hidden_size, self.hidden_size, bias=False)
+        self.layers = nn.ModuleList(
+            [
+                use_component(
+                    "qwen35_decoder_layer",
+                    config=engine_config,
+                    prefix=join_prefix(prefix, "layers.0"),
+                    layer_type="full_attention",
+                )
+            ]
+        )
+        self.norm = norm("norm")
+
+    def forward(
+        self,
+        embeddings: Tensor,
+        previous_hidden: Tensor,
+        rotary: Rotary,
+        cache: CacheContext,
+    ) -> Tensor:
+        hidden_states = self.fc(
+            torch.cat(
+                (
+                    self.pre_fc_norm_embedding(embeddings),
+                    self.pre_fc_norm_hidden(previous_hidden),
+                ),
+                dim=-1,
+            )
         )
         for layer in self.layers:
             hidden_states = layer(hidden_states, rotary, cache)
@@ -171,6 +232,28 @@ class Qwen3_5(BaseModel):
     ) -> Tensor:
         return self.model.language_model(input_ids, positions, forward_context.cache)
 
+    def add_mtp(self) -> None:
+        self.mtp = Qwen35MTP(
+            _text_config(self.model_config), join_prefix(self.prefix, "mtp")
+        )
+
+    def forward_mtp(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        previous_hidden: Tensor,
+        *,
+        forward_context: ForwardContext,
+    ) -> Tensor:
+        decoder = self.model.language_model
+        embeddings = decoder.embed_tokens(input_ids)
+        return self.mtp(
+            embeddings,
+            previous_hidden,
+            decoder.rotary(positions, embeddings.dtype),
+            forward_context.cache,
+        )
+
     def compute_logits(self, hidden_states: Tensor) -> Tensor:
         if self.tie_word_embeddings:
             return self.model.language_model.embed_tokens.project(hidden_states)
@@ -178,4 +261,7 @@ class Qwen3_5(BaseModel):
 
     def gguf_sources(self, file: GGUFFile) -> dict[str, GGUFSource]:
         config = _text_config(self.model_config)
-        return qwen35_gguf_sources(config, file, "model.language_model")
+        sources = qwen35_gguf_sources(config, file, "model.language_model")
+        if self.mtp is not None:
+            sources |= qwen35_mtp_gguf_sources(config, "mtp")
+        return sources
