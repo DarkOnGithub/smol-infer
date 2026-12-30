@@ -366,7 +366,8 @@ def main() -> None:
     parser.add_argument(
         "--cache-tokens",
         type=int,
-        help="limit our cache, and skip workloads that need more tokens at once",
+        help="limit our cache and llama.cpp's, and skip workloads that need more "
+        "tokens at once",
     )
     parser.add_argument("--history", type=Path, default=ROOT / "results/engines.jsonl")
     parser.add_argument("--vllm-python", default=str(TOOLS / "vllm/bin/python"))

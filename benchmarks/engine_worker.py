@@ -51,7 +51,7 @@ class Limits:
     gpu_memory: float
     # Tokens the model's MTP head drafts per step; 0 turns speculation off.
     drafts: int = 0
-    # Most tokens in our cache; None fits every request at its longest.
+    # Most tokens in our cache and llama.cpp's; None fits every request at its longest.
     cache_tokens: int | None = None
 
 
@@ -254,8 +254,14 @@ def llama_engine(limits: Limits) -> tuple[Run, str]:
     }
     if limits.drafts:
         options |= {"--spec-type": "draft-mtp", "--spec-draft-n-max": limits.drafts}
+    flags = []
+    if limits.cache_tokens is not None:
+        options["--ctx-size"] = min(options["--ctx-size"], limits.cache_tokens)
+        # Requests share the cache instead of getting equal parts of it.
+        flags = ["--kv-unified"]
+    arguments = [*(str(x) for pair in options.items() for x in pair), *flags]
     server = subprocess.Popen(
-        [limits.llama_server, *(str(x) for pair in options.items() for x in pair)],
+        [limits.llama_server, *arguments],
         stdout=sys.stderr,
     )
     atexit.register(server.terminate)
