@@ -97,7 +97,12 @@ def engine_generator(
             model,
             CacheManager(
                 layers,
-                CacheConfig(blocks, block_size, max_requests=batch_size),
+                CacheConfig(
+                    blocks,
+                    block_size,
+                    max_requests=batch_size,
+                    max_chunk_tokens=prompt_length,
+                ),
                 device=device,
                 paged_attention=paged_attention,
             ),
