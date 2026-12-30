@@ -122,7 +122,7 @@ def quantized_expert_linear(
 
     Pair ``p`` reads row ``p // fan_out`` of ``x``, whose rows must be contiguous.
     Returns ``[pairs, rows]`` in pair order and the dtype of ``x``. Weights are
-    unpacked in registers, because a stack is too large to unpack in memory.
+    unpacked in registers, again for each block.
     """
     weight = stack.weight
     _, rows, columns = stack.shape

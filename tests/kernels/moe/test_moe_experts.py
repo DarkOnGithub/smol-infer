@@ -3,7 +3,7 @@ import torch
 from torch.nn import functional as F
 
 from smol_infer.kernels import use_kernel
-from smol_infer.kernels.moe import group_by_expert
+from smol_infer.kernels.moe import experts_triton, group_by_expert
 from smol_infer.kernels.quantized import (
     QuantizedStack,
     pack_weight,
@@ -117,6 +117,26 @@ def test_quantized_stacks_match_their_unpacked_matrices(tokens, bits, dtype):
         actual = (results.float().view(tokens, TOP_K, 80) * weights[..., None]).sum(1)
         error = (actual - expected).norm() / expected.norm()
         assert error < (1e-5 if dtype == torch.float32 else 1e-2)
+
+
+# Scratch memory for two matrices divides seven experts into uneven groups.
+@requires_cuda
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_stacks_unpacked_in_groups_match_unpacking_in_registers(bits, monkeypatch):
+    generator = torch.Generator().manual_seed(bits)
+    _, index, weights, *_ = make_inputs(700, "cuda", torch.bfloat16)
+    hidden = torch.randn(700, 128, generator=generator).cuda().bfloat16()
+    gate_up = make_stack(EXPERTS, 128, 128, bits, generator)
+    down = make_stack(EXPERTS, 128, 64, bits, generator)
+    monkeypatch.setattr(experts_triton, "MAX_SCRATCH_WEIGHTS", 2 * 128 * 128)
+    results = []
+    for limit in (10**9, 1):
+        limits = dict.fromkeys(("planes", "offset", "plain"), limit)
+        monkeypatch.setattr(experts_triton, "_MIN_UNPACKED_INTEGER_PAIRS", limits)
+        kernel = use_kernel("moe_experts", "cuda", "triton")
+        results.append(kernel(hidden, index, weights, gate_up, down, activation))
+    expected, actual = (x.float() for x in results)
+    assert (actual - expected).norm() / expected.norm() < 5e-3
 
 
 # Token counts cover single pairs, small blocks, and large ones.

@@ -13,6 +13,7 @@ from smol_infer.kernels.quantized import (
     block_float_expert_linear,
     quantized_expert_linear,
     unpack_block_float,
+    unpack_rows,
 )
 from smol_infer.kernels.quantized.linear_triton import MAX_SCRATCH_WEIGHTS
 from smol_infer.kernels.registry import register_kernel
@@ -26,6 +27,9 @@ _MAX_SINGLE_PAIRS = 64
 # arithmetic a loaded byte costs. Tuned on an A100. An RTX 3070 only breaks even at
 # 256 pairs, but such GPUs cannot hold the models that this is for.
 _MIN_UNPACKED_PAIRS = {4: 64, 8: 256}
+# The same for the integer weights of GGUF files. Bit planes, which hold what is above
+# four bits, cost the most to unpack, and offsets less.
+_MIN_UNPACKED_INTEGER_PAIRS = {"planes": 64, "offset": 128, "plain": 256}
 # Blocks of unpacked weights only cost memory reads, so larger ones pay off.
 _UNPACKED_BLOCK_SIZE = 64
 
@@ -214,8 +218,25 @@ def _multiply_blocks(
     )
 
 
+def _unpack_experts(
+    weight: BlockFloatWeight | QuantizedStack,
+    first: int,
+    count: int,
+    dtype: torch.dtype,
+) -> Tensor:
+    """Return the matrices of ``count`` experts from ``first``."""
+    if isinstance(weight, BlockFloatWeight):
+        return unpack_block_float(weight[first : first + count], dtype)
+    _, rows, columns = weight.shape
+    matrices = unpack_rows(weight.weight, first * rows, count * rows, dtype)
+    return matrices.view(count, rows, columns)
+
+
 def _unpacked_expert_linear(
-    x: Tensor, weight: BlockFloatWeight, blocks: ExpertBlocks, fan_out: int
+    x: Tensor,
+    weight: BlockFloatWeight | QuantizedStack,
+    blocks: ExpertBlocks,
+    fan_out: int,
 ) -> Tensor:
     """Unpack each expert once, as many at a time as fit in scratch memory.
 
@@ -226,16 +247,26 @@ def _unpacked_expert_linear(
     group = max(1, MAX_SCRATCH_WEIGHTS // (rows * columns))
     output = x.new_empty((x.shape[0] * fan_out, rows))
     for first in range(0, num_experts, group):
-        matrices = unpack_block_float(weight[first : first + group], x.dtype)
+        count = min(group, num_experts - first)
+        matrices = _unpack_experts(weight, first, count, x.dtype)
         _multiply_blocks(x, matrices, first, blocks, output, fan_out)
     return output
 
 
 def _unpacks_once(weight: ExpertWeight, pairs: int) -> bool:
-    return (
-        isinstance(weight, BlockFloatWeight)
-        and pairs >= _MIN_UNPACKED_PAIRS[weight.bits] * weight.shape[0]
-    )
+    if isinstance(weight, BlockFloatWeight):
+        limit = _MIN_UNPACKED_PAIRS[weight.bits]
+    elif isinstance(weight, QuantizedStack):
+        packed = weight.weight
+        if packed.planes is not None:
+            limit = _MIN_UNPACKED_INTEGER_PAIRS["planes"]
+        elif packed.offset is not None:
+            limit = _MIN_UNPACKED_INTEGER_PAIRS["offset"]
+        else:
+            limit = _MIN_UNPACKED_INTEGER_PAIRS["plain"]
+    else:
+        return False
+    return pairs >= limit * weight.shape[0]
 
 
 def _expert_linear(
@@ -243,10 +274,10 @@ def _expert_linear(
 ) -> Tensor:
     if isinstance(weight, Tensor):
         return _dense_expert_linear(x, weight, blocks, fan_out)
-    if isinstance(weight, QuantizedStack):
-        return quantized_expert_linear(x, weight, blocks, fan_out)
     if _unpacks_once(weight, x.shape[0] * fan_out):
         return _unpacked_expert_linear(x, weight, blocks, fan_out)
+    if isinstance(weight, QuantizedStack):
+        return quantized_expert_linear(x, weight, blocks, fan_out)
     return block_float_expert_linear(x, weight, blocks, fan_out)
 
 

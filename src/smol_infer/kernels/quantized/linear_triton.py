@@ -212,6 +212,8 @@ def _unpack_kernel(
     scale,
     offset,
     output,
+    FIRST_ROW,
+    COUNT,
     ROWS,
     COLUMNS,
     BITS: tl.constexpr,
@@ -221,8 +223,9 @@ def _unpack_kernel(
     BR: tl.constexpr,
 ):
     G: tl.constexpr = 32
-    row = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
-    row = tl.minimum(row, ROWS - 1)
+    output_row = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
+    output_row = tl.minimum(output_row, COUNT - 1)
+    row = FIRST_ROW + output_row
     chunk = tl.program_id(1)
     column = tl.arange(0, G)[None, :]
     pair = 0
@@ -246,21 +249,28 @@ def _unpack_kernel(
             SCALE_GROUP,
             HAS_OFFSET,
         )
-        target = output + row[:, None] * COLUMNS + group * G + column
+        target = output + output_row[:, None] * COLUMNS + group * G + column
         tl.store(target, weight.to(output.dtype.element_ty))
 
 
-def _unpack(weight: QuantizedWeight, dtype: torch.dtype) -> Tensor:
-    """Do the same as ``weight.dequantize(dtype)`` in one pass over the memory."""
-    rows, columns = weight.rows, weight.columns
-    output = weight.scale.new_empty((rows, columns), dtype=dtype)
-    _unpack_kernel[(triton.cdiv(rows, 32), columns // (2 * GROUP))](
+def unpack_rows(
+    weight: QuantizedWeight, first: int, count: int, dtype: torch.dtype
+) -> Tensor:
+    """Return ``weight.dequantize(dtype)[first : first + count]``.
+
+    Takes one pass over the memory, and none over the other rows.
+    """
+    columns = weight.columns
+    output = weight.scale.new_empty((count, columns), dtype=dtype)
+    _unpack_kernel[(triton.cdiv(count, 32), columns // (2 * GROUP))](
         weight.codes,
         weight.planes,
         weight.scale,
         weight.offset,
         output,
-        rows,
+        first,
+        count,
+        weight.rows,
         columns,
         BITS=weight.bits,
         ZERO_POINT=weight.zero_point,
@@ -303,7 +313,7 @@ def triton_quantized_linear(x: Tensor, weight: QuantizedWeight) -> Tensor:
     """
     tokens, rows = x.shape[0], weight.rows
     if tokens > _MAX_DIRECT_TOKENS and rows * weight.columns <= MAX_SCRATCH_WEIGHTS:
-        return F.linear(x, _unpack(weight, x.dtype))
+        return F.linear(x, unpack_rows(weight, 0, rows, x.dtype))
     chunks = weight.columns // (2 * GROUP)
     formats = {
         "BITS": weight.bits,
