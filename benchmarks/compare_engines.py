@@ -6,6 +6,10 @@ driven. Every run is appended to a history file. Reports use the latest result o
 each engine, so after a change to ours, ``--engines smol`` is enough to compare
 it with its previous result and with the other engines. ``--engines`` without
 names only prints the report.
+
+``--drafts 0 2`` compares speculative decoding with each model's MTP head instead.
+How often drafts are right depends on the text, so this uses prompts that ask
+about source code rather than the repeated text of the other workloads.
 """
 
 from __future__ import annotations
@@ -15,11 +19,12 @@ import json
 import subprocess
 import sys
 from collections.abc import Iterator, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from statistics import median, quantiles
+from sysconfig import get_path
 
 from transformers import AutoTokenizer
 
@@ -31,6 +36,35 @@ ROOT = Path(__file__).parent
 TOOLS = Path.home() / ".cache" / "smol-infer-bench"
 OURS = "smol"
 MIXED_LENGTHS = (32, 1024, 128, 2048, 64, 512, 256, 128)
+# Standard library modules to ask about, and what to ask.
+SOURCES = (
+    "heapq",
+    "textwrap",
+    "statistics",
+    "fractions",
+    "shlex",
+    "queue",
+    "difflib",
+    "calendar",
+    "csv",
+    "graphlib",
+    "gettext",
+    "random",
+    "zipapp",
+    "tempfile",
+    "configparser",
+    "copy",
+)
+TASKS = (
+    "Explain in plain English what this code does.",
+    "Write unit tests for this code.",
+    "List possible bugs or edge cases in this code.",
+    "Rewrite the first function in JavaScript.",
+    "Write a short tutorial for beginners about this module.",
+    "Describe the algorithms used here and their complexity.",
+    "Suggest three improvements and show the changed code.",
+    "Write a dialogue in which two engineers review this code.",
+)
 
 
 @dataclass(frozen=True)
@@ -74,6 +108,25 @@ class Workload:
             prompt[: MIXED_LENGTHS[index % len(MIXED_LENGTHS)]]
             for index, prompt in enumerate(longest)
         ]
+
+
+def make_task_prompts(tokenizer, requests: int, length: int) -> list[list[int]]:
+    """Ask different questions about different code, in ``length`` tokens each."""
+    prompts = []
+    for index in range(requests):
+        path = Path(get_path("stdlib"), f"{SOURCES[index % len(SOURCES)]}.py")
+        chat = tokenizer.apply_chat_template(
+            [{"role": "user", "content": f"<code>\n\n{TASKS[index % len(TASKS)]}"}],
+            add_generation_prompt=True,
+            enable_thinking=False,
+            tokenize=False,
+        )
+        before, after = (tokenizer(part)["input_ids"] for part in chat.split("<code>"))
+        code = tokenizer(path.read_text())["input_ids"]
+        prompts.append([*before, *code[: length - len(before) - len(after)], *after])
+        if len(prompts[-1]) != length:
+            raise ValueError(f"{path.name} is too short for {length} tokens")
+    return prompts
 
 
 def summarize(prompts: list[list[int]], times: list[list[float]]) -> dict:
@@ -154,7 +207,10 @@ def run_engine(
                         break
                     if any(len(x) != workload.new_tokens for x in reply["tokens"]):
                         raise RuntimeError(f"{engine} returned the wrong output length")
-                    runs.append((summarize(prompts, reply["times"]), reply["tokens"]))
+                    summary = summarize(prompts, reply["times"])
+                    if "drafted" in reply:
+                        summary["acceptance"] = reply["accepted"] / reply["drafted"]
+                    runs.append((summary, reply["tokens"]))
                 else:
                     clock, temperature = query_gpu("clocks.sm,temperature.gpu")
                     runs = sorted(runs[1:], key=lambda run: run[0]["seconds"])
@@ -238,6 +294,38 @@ def report(history: list[dict], workloads: Sequence[Workload], setup: dict) -> s
     return "\n\n".join(sections)
 
 
+def report_drafts(
+    history: list[dict], workloads: Sequence[Workload], setup: dict, drafts: list[int]
+) -> str:
+    """Tabulate the latest results of every engine and number of drafts."""
+    latest = {
+        (Workload(**row["workload"]), row["engine"], row["drafts"]): row
+        for row in history
+        if "drafts" in row
+        and all(row.get(key) == value for key, value in setup.items())
+    }
+    columns = [
+        (engine, count)
+        for engine in ENGINES
+        for count in drafts
+        if any((workload, engine, count) in latest for workload in workloads)
+    ]
+    titles = {name: metric.title for name, metric in METRICS.items()}
+    titles["acceptance"] = "fraction of drafts accepted"
+    sections = []
+    for name, title in titles.items():
+        rows = [
+            (
+                workload.name,
+                *(latest.get((workload, *column), {}).get(name) for column in columns),
+            )
+            for workload in workloads
+        ]
+        headers = ("requests x prompt", *(f"{x} +{count}" for x, count in columns))
+        sections.append(f"{title}\n\n{format_table(headers, rows)}")
+    return "\n\n".join(sections)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
@@ -277,7 +365,17 @@ def main() -> None:
     parser.add_argument(
         "--vllm-gpu-memory", type=float, default=0.7, help="fraction vLLM may use"
     )
+    parser.add_argument(
+        "--drafts",
+        type=int,
+        nargs="+",
+        help="tokens to draft per step with the model's MTP head; 0 is none",
+    )
     args = parser.parse_args()
+    if args.drafts:
+        # Neither can serve these workloads.
+        args.mixed = 0
+        args.engines = [engine for engine in args.engines if engine != "hf"]
     if args.new_tokens < 3:
         parser.error("--new-tokens must be at least 3 to time gaps")
     if args.gguf is None and (args.quantized or "llama.cpp" in args.engines):
@@ -319,14 +417,28 @@ def main() -> None:
 
     if args.engines:
         tokenizer = AutoTokenizer.from_pretrained(args.model)
-        prepared = [(workload, workload.prompts(tokenizer)) for workload in workloads]
+        prepared = [
+            (
+                workload,
+                make_task_prompts(tokenizer, workload.requests, workload.prompt)
+                if args.drafts
+                else workload.prompts(tokenizer),
+            )
+            for workload in workloads
+        ]
         revision = git_revision()
         outputs: dict[Workload, list[list[int]]] = {}
-        for engine in args.engines:
+        runs = [(x, count) for x in args.engines for count in args.drafts or [None]]
+        for engine, drafts in runs:
             python = args.vllm_python if engine == "vllm" else sys.executable
             log_path = args.history.parent / f"{engine}.log"
             results = run_engine(
-                engine, limits, python, prepared, args.repeats, log_path
+                engine,
+                replace(limits, drafts=drafts or 0),
+                python,
+                prepared,
+                args.repeats,
+                log_path,
             )
             for workload, tokens, result in results:
                 # The first engine run is the reference for the others.
@@ -340,12 +452,15 @@ def main() -> None:
                     **result,
                     "matching": matching_fraction(tokens, reference),
                 }
+                if drafts is not None:
+                    row["drafts"] = drafts
                 history.append(row)
                 with args.history.open("a") as file:
                     print(json.dumps(row), file=file)
                 low, high = row["seconds_range"]
+                label = engine if drafts is None else f"{engine} +{drafts}"
                 print(
-                    f"{engine}, {workload.name}: {row['seconds']:.2f} s "
+                    f"{label}, {workload.name}: {row['seconds']:.2f} s "
                     f"[{low:.2f}, {high:.2f}], {row['clock_mhz']} MHz, "
                     f"{row['temperature']} C, {row['matching']:.0%} same tokens",
                     flush=True,
@@ -354,7 +469,11 @@ def main() -> None:
 
     weights = f" ({setup['weights']})" if args.quantized else ""
     print(f"{args.model}{weights} on {setup['gpu']}, {args.new_tokens} new tokens\n")
-    print(report(history, workloads, setup))
+    if args.drafts:
+        print(report_drafts(history, workloads, setup, args.drafts))
+    else:
+        history = [row for row in history if "drafts" not in row]
+        print(report(history, workloads, setup))
 
 
 if __name__ == "__main__":

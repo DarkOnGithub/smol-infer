@@ -7,7 +7,8 @@ standard library at module level.
 The first input line holds the :class:`Limits`. Each later line is a workload,
 ``{"prompts": [[token, ...], ...], "new_tokens": count}``, whose requests are
 submitted at once. The reply holds each request's output ``tokens`` and the
-``times`` they reached the host, in seconds since submission. Engines stay loaded
+``times`` they reached the host, in seconds since submission. With drafts, it also
+holds the number ``drafted`` and ``accepted``. Engines stay loaded
 and warm between workloads, decode greedily, ignore stop tokens, and do not reuse
 prefixes.
 """
@@ -26,7 +27,8 @@ from dataclasses import dataclass
 from http.client import HTTPConnection
 from time import perf_counter, sleep
 
-type Result = tuple[list[list[int]], list[list[float]]]
+# Tokens, times, and, with drafts, how many were drafted and accepted.
+type Result = tuple[list[list[int]], list[list[float]], tuple[int, int] | None]
 type Run = Callable[[list[list[int]], int], Result]
 
 
@@ -47,6 +49,8 @@ class Limits:
     llama_server: str
     ubatch: int
     gpu_memory: float
+    # Tokens the model's MTP head drafts per step; 0 turns speculation off.
+    drafts: int = 0
 
 
 def smol_engine(limits: Limits) -> tuple[Run, str]:
@@ -55,7 +59,7 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
     from smol_infer.config.cache_config import CacheConfig
     from smol_infer.config.scheduler_config import SchedulerConfig
     from smol_infer.engine.cache.cache_manager import CacheManager
-    from smol_infer.engine.generation import GenerationEngine
+    from smol_infer.engine.generation import GenerationEngine, create_drafter
     from smol_infer.model import load_model
 
     block_size = 16
@@ -67,13 +71,20 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
         torch.bfloat16,
         gguf=gguf,
         quantized_linear=limits.quantized_linear,
+        mtp=limits.drafts > 0,
     )
-    blocks = limits.max_requests * -(-limits.max_seq_len // block_size)
+    longest = limits.max_seq_len + limits.drafts
+    blocks = limits.max_requests * -(-longest // block_size)
     engine = GenerationEngine(
         model,
         CacheManager(
             model.cache_layers(),
-            CacheConfig(blocks, block_size, max_requests=limits.max_requests),
+            CacheConfig(
+                blocks,
+                block_size,
+                max_requests=limits.max_requests,
+                max_chunk_tokens=limits.token_budget,
+            ),
             device=device,
         ),
         SchedulerConfig(
@@ -86,6 +97,7 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
             prefill_chunk_size=limits.token_budget,
             max_seq_len=limits.max_seq_len,
         ),
+        drafter=create_drafter(model, limits.drafts) if limits.drafts else None,
     )
 
     @torch.inference_mode()
@@ -93,8 +105,10 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
         tokens: list[list[int]] = [[] for _ in prompts]
         times: list[list[float]] = [[] for _ in prompts]
         start = perf_counter()
-        for index, prompt in enumerate(prompts):
+        states = [
             engine.submit(str(index), prompt, new_tokens)
+            for index, prompt in enumerate(prompts)
+        ]
         while engine.has_pending:
             outputs = engine.step()
             now = perf_counter() - start
@@ -102,13 +116,18 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
                 index = int(output.request_id)
                 tokens[index].append(output.token_id)
                 times[index].append(now)
-        return tokens, times
+        if not limits.drafts:
+            return tokens, times, None
+        drafted = sum(state.stats.drafted_tokens for state in states)
+        return tokens, times, (drafted, sum(s.stats.accepted_tokens for s in states))
 
     kernel = f", {limits.quantized_linear}" if limits.quantized_linear else ""
     return run, f"torch {torch.__version__}{kernel}"
 
 
 def hf_engine(limits: Limits) -> tuple[Run, str]:
+    if limits.drafts:
+        raise ValueError("only batches of one can use drafts in generate()")
     import torch
     import transformers
     from transformers import AutoConfig
@@ -125,7 +144,7 @@ def hf_engine(limits: Limits) -> tuple[Run, str]:
         if len(set(map(len, prompts))) > 1:
             raise ValueError("generate() needs padding for unequal prompts")
         result = generate(prompts, new_tokens)
-        return result.tokens, [result.step_times for _ in prompts]
+        return result.tokens, [result.step_times for _ in prompts], None
 
     return run, transformers.__version__
 
@@ -145,15 +164,31 @@ def vllm_engine(limits: Limits) -> tuple[Run, str]:
             max_num_batched_tokens=limits.token_budget,
             gpu_memory_utilization=limits.gpu_memory,
             enable_prefix_caching=False,
+            # Counts of drafted and accepted tokens are part of these.
+            disable_log_stats=not limits.drafts,
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": limits.drafts,
+            }
+            if limits.drafts
+            else None,
         )
     )
     submitted = 0
+
+    def count_drafts() -> tuple[int, int]:
+        counts = {metric.name: metric for metric in engine.get_metrics()}
+        return tuple(
+            counts[f"vllm:spec_decode_num_{name}_tokens"].value
+            for name in ("draft", "accepted")
+        )
 
     def run(prompts: list[list[int]], new_tokens: int) -> Result:
         nonlocal submitted
         tokens: list[list[int]] = [[] for _ in prompts]
         times: list[list[float]] = [[] for _ in prompts]
         indices = {}
+        before = count_drafts() if limits.drafts else None
         start = perf_counter()
         for index, prompt in enumerate(prompts):
             request_id = str(submitted)
@@ -178,7 +213,10 @@ def vllm_engine(limits: Limits) -> tuple[Run, str]:
                 new = output.outputs[0].token_ids
                 tokens[index].extend(new)
                 times[index].extend([now] * len(new))
-        return tokens, times
+        if before is None:
+            return tokens, times, None
+        drafted, accepted = (x - y for x, y in zip(count_drafts(), before))
+        return tokens, times, (drafted, accepted)
 
     return run, vllm.__version__
 
@@ -193,13 +231,15 @@ def llama_engine(limits: Limits) -> tuple[Run, str]:
         "--gpu-layers": 999,
         "--flash-attn": "on",
         "--parallel": limits.max_requests,
-        "--ctx-size": limits.max_requests * limits.max_seq_len,
+        "--ctx-size": limits.max_requests * (limits.max_seq_len + limits.drafts),
         "--batch-size": max(limits.token_budget, limits.ubatch),
         "--ubatch-size": limits.ubatch,
         # Both only serve prompt reuse, and cost time while prefilling.
         "--ctx-checkpoints": 0,
         "--cache-ram": 0,
     }
+    if limits.drafts:
+        options |= {"--spec-type": "draft-mtp", "--spec-draft-n-max": limits.drafts}
     server = subprocess.Popen(
         [limits.llama_server, *(str(x) for pair in options.items() for x in pair)],
         stdout=sys.stderr,
@@ -222,6 +262,7 @@ def llama_engine(limits: Limits) -> tuple[Run, str]:
     def run(prompts: list[list[int]], new_tokens: int) -> Result:
         tokens: list[list[int]] = [[] for _ in prompts]
         times: list[list[float]] = [[] for _ in prompts]
+        drafted = accepted = 0
         body = json.dumps(
             {
                 "prompt": prompts if len(prompts) > 1 else prompts[0],
@@ -252,8 +293,16 @@ def llama_engine(limits: Limits) -> tuple[Run, str]:
             new = event["tokens"]
             tokens[event["index"]].extend(new)
             times[event["index"]].extend([now] * len(new))
+            if event["stop"]:
+                # The server drops tokens at the end that are part of a character.
+                missing = event["tokens_predicted"] - len(tokens[event["index"]])
+                tokens[event["index"]].extend([-1] * missing)
+                times[event["index"]].extend([now] * missing)
+                timings = event["timings"]
+                drafted += timings.get("draft_n", 0)
+                accepted += timings.get("draft_n_accepted", 0)
         connection.close()
-        return tokens, times
+        return tokens, times, (drafted, accepted) if limits.drafts else None
 
     version = subprocess.run(
         [limits.llama_server, "--version"], capture_output=True, text=True, check=True
@@ -284,11 +333,14 @@ def main() -> None:
     for line in sys.stdin:
         workload = json.loads(line)
         try:
-            tokens, times = run(workload["prompts"], workload["new_tokens"])
+            tokens, times, drafts = run(workload["prompts"], workload["new_tokens"])
         except Exception as error:  # noqa: BLE001 - the parent reports it and moves on
             reply({"error": f"{type(error).__name__}: {error}"[:300]})
         else:
-            reply({"tokens": tokens, "times": times})
+            message = {"tokens": tokens, "times": times}
+            if drafts is not None:
+                message["drafted"], message["accepted"] = drafts
+            reply(message)
 
 
 if __name__ == "__main__":

@@ -198,7 +198,7 @@ def run_trace(
                 memory_wait[request_id] += after - before
             for output in outputs:
                 emissions[output.request_id].append(
-                    states[output.request_id].output_timestamps[-1] - start
+                    states[output.request_id].stats.output_timestamps[-1] - start
                 )
                 if (
                     len(emissions[output.request_id])
@@ -221,8 +221,8 @@ def run_trace(
             itl.extend(gaps)
             tokens += len(times)
             state = states[request_id]
-            if state.admitted_at is not None:
-                queue.append(state.admitted_at - (start + arrival.at))
+            if state.stats.admitted_at is not None:
+                queue.append(state.stats.admitted_at - (start + arrival.at))
             good += int(first <= ttft_target and all(gap <= itl_target for gap in gaps))
         return {
             "mode": mode,
@@ -250,15 +250,15 @@ def run_trace(
             "memory_blocked_request_ms": sum(memory_wait.values()) * 1000,
             "group_capacity": manager.group_capacities,
             "peak_physical_blocks": telemetry.peak_group_usage,
-            "evictions": sum(state.evictions for state in states.values()),
+            "evictions": sum(state.stats.evictions for state in states.values()),
             "max_evictions_per_request": max(
-                state.evictions for state in states.values()
+                state.stats.evictions for state in states.values()
             ),
             "recomputed_tokens": sum(
-                state.recomputed_tokens for state in states.values()
+                state.stats.recomputed_tokens for state in states.values()
             ),
             "prefix_hit_tokens": sum(
-                state.prefix_hit_tokens for state in states.values()
+                state.stats.prefix_hit_tokens for state in states.values()
             ),
             "processed_tokens": sum(r.token_count for r in telemetry.forwards),
             "forwards": [
