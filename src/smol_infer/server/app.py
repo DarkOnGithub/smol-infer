@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from secrets import compare_digest
@@ -26,7 +33,7 @@ from smol_infer.server.protocol import (
     CompletionRequest,
     GenerationRequest,
 )
-from smol_infer.server.text import TextStream
+from smol_infer.server.text import Piece, Section, TextStream, find_section_tokens
 
 # Default of OpenAI's completions endpoint; chats may fill the context instead.
 COMPLETION_MAX_TOKENS = 16
@@ -39,20 +46,56 @@ class ResponseFormat:
     id_prefix: str
     object: str
     chunk_object: str
-    # Each returns the fields of a choice that hold some text.
-    message: Callable[[str], dict[str, Any]]
-    delta: Callable[[str], dict[str, Any]]
+    # Each returns the fields of a choice that hold some output.
+    message: Callable[[Sequence[Piece]], dict[str, Any]]
+    delta: Callable[[Piece], dict[str, Any]]
     # Fields of the first and last streamed choices, which hold no text.
     opening: dict[str, Any] | None
     closing: dict[str, Any]
+
+
+def _join(pieces: Sequence[Piece], section: Section) -> str:
+    return "".join(piece.text for piece in pieces if piece.section == section)
+
+
+def _tool_call(piece: Piece) -> dict[str, Any]:
+    try:
+        call = json.loads(piece.text)
+        name, arguments = call["name"], json.dumps(call["args"], ensure_ascii=False)
+    except ValueError, KeyError, TypeError:
+        # Clients report invalid arguments to the model, which can then try again.
+        name, arguments = piece.name, piece.text
+    return {
+        "id": f"call_{uuid4().hex}",
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def _chat_message(pieces: Sequence[Piece]) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": _join(pieces, "text")}
+    if thinking := _join(pieces, "thinking"):
+        message["reasoning_content"] = thinking
+    if calls := [_tool_call(x) for x in pieces if x.section == "tool_call"]:
+        message["tool_calls"] = calls
+        message["content"] = message["content"] or None
+    return {"message": message}
+
+
+def _chat_delta(piece: Piece) -> dict[str, Any]:
+    if piece.section == "tool_call":
+        call = {"index": piece.index, **_tool_call(piece)}
+        return {"delta": {"tool_calls": [call]}}
+    field = "reasoning_content" if piece.section == "thinking" else "content"
+    return {"delta": {field: piece.text}}
 
 
 CHAT = ResponseFormat(
     id_prefix="chatcmpl",
     object="chat.completion",
     chunk_object="chat.completion.chunk",
-    message=lambda text: {"message": {"role": "assistant", "content": text}},
-    delta=lambda text: {"delta": {"content": text}},
+    message=_chat_message,
+    delta=_chat_delta,
     opening={"delta": {"role": "assistant", "content": ""}},
     closing={"delta": {}},
 )
@@ -60,8 +103,8 @@ COMPLETION = ResponseFormat(
     id_prefix="cmpl",
     object="text_completion",
     chunk_object="text_completion",
-    message=lambda text: {"text": text},
-    delta=lambda text: {"text": text},
+    message=lambda pieces: {"text": _join(pieces, "text")},
+    delta=lambda piece: {"text": piece.text},
     opening=None,
     closing={"text": ""},
 )
@@ -80,6 +123,7 @@ def create_app(
     async_engine = AsyncEngine(engine)
     text_config = engine.model.model_config.get_text_config()
     stop_token_ids = get_stop_token_ids(tokenizer, text_config)
+    section_tokens = find_section_tokens(tokenizer)
     vocab_size = get_int_config(text_config, "vocab_size")
     max_seq_len = engine.config.max_seq_len
     created = int(time())
@@ -135,21 +179,28 @@ def create_app(
 
     @app.post("/v1/chat/completions")
     async def chat_completions(body: ChatCompletionRequest, request: Request) -> Any:
+        tools = None if body.tool_choice == "none" else body.tools or None
+        if tools and not section_tokens:
+            # The calls would arrive as text in a format that clients do not expect.
+            raise HTTPException(400, f"tools are not supported for {model_name}")
         options: dict[str, Any] = {
             **body.chat_template_kwargs,
+            "tools": tools,
             "add_generation_prompt": True,
             "tokenize": True,
             "return_dict": False,
         }
-        messages = [message.for_template() for message in body.messages]
+        if body.reasoning_effort is not None:
+            options.setdefault("reasoning_effort", body.reasoning_effort)
         try:
+            messages = [message.for_template() for message in body.messages]
             prompt = cast(list[int], tokenizer.apply_chat_template(messages, **options))
         except (TemplateError, ValueError) as error:
             raise HTTPException(400, f"cannot apply the chat template: {error}")
         max_tokens = body.max_completion_tokens or body.max_tokens
         if max_tokens is None:
             max_tokens = max(1, max_seq_len - len(prompt))
-        return await respond(request, body, prompt, max_tokens, CHAT)
+        return await respond(request, body, prompt, max_tokens, CHAT, section_tokens)
 
     @app.post("/v1/completions")
     async def completions(body: CompletionRequest, request: Request) -> Any:
@@ -168,6 +219,7 @@ def create_app(
         prompt: list[int],
         max_tokens: int,
         style: ResponseFormat,
+        section_tokens: Mapping[int, Section] | None = None,
     ) -> Any:
         if body.model != model_name:
             raise HTTPException(404, f"model {body.model!r} is not served here")
@@ -179,10 +231,14 @@ def create_app(
             )
         request_id = f"{style.id_prefix}-{uuid4().hex}"
         stream = TextStream(
-            tokenizer.backend_tokenizer, prompt, stop_token_ids, body.stops
+            tokenizer.backend_tokenizer,
+            prompt,
+            stop_token_ids,
+            body.stops,
+            section_tokens,
         )
 
-        async def generate() -> AsyncGenerator[str]:
+        async def generate() -> AsyncGenerator[Piece]:
             tokens = async_engine.generate(
                 request_id, prompt, max_tokens, stop_token_ids, body.sampling
             )
@@ -202,14 +258,14 @@ def create_app(
         pieces = generate()
         if not body.stream:
 
-            async def collect() -> str:
-                return "".join([piece async for piece in pieces])
+            async def collect() -> list[Piece]:
+                return [piece async for piece in pieces]
 
-            text = await _unless_disconnected(request, collect())
+            output = await _unless_disconnected(request, collect())
             return {
                 **head,
                 "object": style.object,
-                "choices": [_choice(style.message(text), stream.finish_reason)],
+                "choices": [_choice(style.message(output), stream.finish_reason)],
                 "usage": usage(),
             }
 

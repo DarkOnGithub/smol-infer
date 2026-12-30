@@ -1,3 +1,4 @@
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic, sleep
@@ -10,7 +11,9 @@ from transformers import PreTrainedTokenizerFast
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.generation import GenerationEngine
 from smol_infer.server import create_app
-from smol_infer.server.text import StopStrings
+from smol_infer.server.app import CHAT as CHAT_FORMAT
+from smol_infer.server.protocol import ChatMessage
+from smol_infer.server.text import StopStrings, TextStream, find_section_tokens
 from tests.engine.test_generation import make_manager, make_model
 
 MAX_SEQ_LEN = 24
@@ -160,6 +163,7 @@ def test_stop_string_ends_and_cancels(client, engine, stream):
         (CHAT, {"messages": [{"role": "bad", "content": "a"}]}, 400),
         (CHAT, {"messages": []}, 400),
         (CHAT, {"messages": messages(), "n": 2}, 400),
+        (CHAT, {"messages": messages(), "tools": [{"type": "function"}]}, 400),
         (CHAT, {"messages": messages(), "temperature": -1}, 400),
         (TEXT, {"prompt": ""}, 400),
         (TEXT, {"prompt": "", "stream": True}, 400),
@@ -199,3 +203,79 @@ def test_stop_strings_split_across_pieces():
     tail = StopStrings(["END"])
     assert tail.feed("xEN") == ("x", False)
     assert tail.flush() == "EN"
+
+
+INKLING_REPLY = (
+    "<|message_model|><|content_thinking|>I should look.<|end_message|>"
+    "<|message_model|><|content_text|>Let me check.<|end_message|>"
+    '<|message_model|>read<|content_invoke_tool_json|>{"name":"read","args":'
+    '{"path":"a b.txt"}}<|end_message|>'
+    "<|message_model|>read<|content_invoke_tool_json|>{broken<|end_message|>"
+)
+
+
+def make_section_tokenizer():
+    markers = [
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+    ]
+    characters = sorted(set(INKLING_REPLY)) + ["<unk>"]
+    vocab = {character: index for index, character in enumerate(characters)}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+    tokenizer.decoder = decoders.Fuse()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer,
+        unk_token="<unk>",
+        eos_token="<eos>",
+        additional_special_tokens=markers,
+    )
+
+
+def test_sections_become_thinking_text_and_tool_calls():
+    tokenizer = make_section_tokenizer()
+    sections = find_section_tokens(tokenizer)
+    assert len(sections) == 5
+    assert find_section_tokens(make_tokenizer()) == {}
+    tokens = [*tokenizer(INKLING_REPLY).input_ids, tokenizer.eos_token_id]
+    stream = TextStream(
+        tokenizer.backend_tokenizer,
+        [],
+        frozenset({tokenizer.eos_token_id}),
+        # Must not end the thinking, which has the same words.
+        ["look"],
+        sections,
+    )
+
+    async def collect():
+        async def generate():
+            for token in tokens:
+                yield token
+
+        return [piece async for piece in stream.pieces(generate())]
+
+    pieces = asyncio.run(collect())
+    message = CHAT_FORMAT.message(pieces)["message"]
+    assert message["reasoning_content"] == "I should look."
+    assert message["content"] == "Let me check."
+    first, second = (call["function"] for call in message["tool_calls"])
+    assert first["name"] == "read"
+    assert json.loads(first["arguments"]) == {"path": "a b.txt"}
+    # The name comes from the header if the call is not valid JSON.
+    assert second == {"name": "read", "arguments": "{broken"}
+    assert stream.finish_reason == "tool_calls"
+    deltas = [CHAT_FORMAT.delta(piece)["delta"] for piece in pieces]
+    indices = [x["tool_calls"][0]["index"] for x in deltas if "tool_calls" in x]
+    assert indices == [0, 1]
+
+
+def test_messages_with_tools_reach_the_template():
+    call = {"id": "1", "function": {"name": "read", "arguments": '{"path": "a"}'}}
+    message = ChatMessage(role="assistant", content=None, tool_calls=[call])
+    (converted,) = message.for_template()["tool_calls"]
+    assert converted["function"] == {"name": "read", "arguments": {"path": "a"}}
+    answer = ChatMessage(role="tool", content="text", tool_call_id="1")
+    assert answer.for_template()["tool_call_id"] == "1"
