@@ -9,6 +9,20 @@ def get_config_value(config: Any, name: str, default: Any = None) -> Any:
     return getattr(config, name, default)
 
 
+def get_stop_token_ids(tokenizer: Any, text_config: Any) -> frozenset[int]:
+    """Collect the end tokens of a tokenizer and a model, which can differ."""
+    token_ids: set[int] = set()
+    for stop_ids in (
+        tokenizer.eos_token_id,
+        get_config_value(text_config, "eos_token_id"),
+    ):
+        if isinstance(stop_ids, int):
+            token_ids.add(stop_ids)
+        elif stop_ids is not None:
+            token_ids.update(stop_ids)
+    return frozenset(token_ids)
+
+
 def get_int_config(config: Any, name: str, default: Any = None) -> int:
     """Return a required integer config field, with an optional default."""
     value = get_config_value(config, name, default)

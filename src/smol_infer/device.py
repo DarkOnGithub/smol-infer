@@ -1,4 +1,4 @@
-"""Host-to-device transfers for the inference path."""
+"""Device selection, and host-to-device transfers for the inference path."""
 
 from collections.abc import Sequence
 from typing import Any
@@ -7,6 +7,14 @@ import torch
 from torch import Tensor
 
 from smol_infer.telemetry import profiled
+
+
+def default_device() -> tuple[torch.device, torch.dtype]:
+    """Return the best available device and the dtype to run models in on it."""
+    if not torch.cuda.is_available():
+        return torch.device("cpu"), torch.float32
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    return torch.device("cuda"), dtype
 
 
 @profiled("upload")
