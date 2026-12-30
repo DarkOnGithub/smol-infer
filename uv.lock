@@ -427,6 +427,19 @@ wheels = [
 ]
 
 [[package]]
+name = "fla-core"
+version = "0.6.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "einops" },
+    { name = "packaging" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/58/34/b0a6291e6b753c9bffb7545f61a06d11f4a78850ec955562cca4d5db247d/fla_core-0.6.2.tar.gz", hash = "sha256:49ee987dc85e08a92b5f483e42989f180b3418f6400bf4f5f5e87718f1bbf89a", size = 989089, upload-time = "2026-12-18T08:18:10.675Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/17/7b/d9bdeb9decc3c4005bc917557e945729758aa50f21b8e2fe431688b3d9f0/fla_core-0.6.2-py3-none-any.whl", hash = "sha256:8b061ad4dd4aba3f9ddf91dbd75aed1fe4473a011d12d2251df52a19530e7e4a", size = 1382014, upload-time = "2026-12-18T08:18:09.39Z" },
+]
+
+[[package]]
 name = "flashinfer-python"
 version = "0.7.8"
 source = { registry = "https://pypi.org/simple" }
@@ -463,6 +476,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/77/cd/9be253869fc42e764de7f3dedd6969af7d44ff9c3375214a3442a6f3fc08/fsspec-2026.9.0.tar.gz", hash = "sha256:0f08147951c8cb31d844c3547d631053b127863b60be04cf06e121333ee0e2fe", size = 333545, upload-time = "2026-09-18T17:50:42.825Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6c/c0/a98505f18594f1bce828bb159cec0fcf9860562f1a2c85913409fc8f3d9e/fsspec-2026.9.0-py3-none-any.whl", hash = "sha256:8dd6e646e99ea382bd85f97a45e6b526a442d79423a7dc673f1e2756d05fcb5f", size = 221738, upload-time = "2026-09-18T17:50:41.341Z" },
+]
+
+[[package]]
+name = "gguf"
+version = "0.19.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "pyyaml" },
+    { name = "requests" },
+    { name = "tqdm" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/48/ae/17f1308ae45cd7b08ebb521747d5b23f4efc4d172038a4e228dd5106c3ff/gguf-0.19.0.tar.gz", hash = "sha256:dbadcd6cc7ccd44256f2229fe7c2dff5e8aa5cf0612ab987fd2b1a57e428923f", size = 111220, upload-time = "2026-05-06T13:04:03.667Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b3/bb/d71d6da82763528c2c2ed6b59a9d6142c6595545a4c448e2085d155e88c2/gguf-0.19.0-py3-none-any.whl", hash = "sha256:70bcd10edfe697fb2dad6e40af2234b9d8ece9a41a99761405121ebda1c3c1cd", size = 118475, upload-time = "2026-05-06T13:04:02.588Z" },
 ]
 
 [[package]]
@@ -1744,7 +1772,9 @@ name = "smol-infer"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "fla-core" },
     { name = "flashinfer-python" },
+    { name = "gguf" },
     { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "psutil" },
@@ -1766,7 +1796,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "fla-core", specifier = ">=0.6.2" },
     { name = "flashinfer-python", specifier = ">=0.7.8" },
+    { name = "gguf", specifier = ">=0.10.0" },
     { name = "huggingface-hub", specifier = ">=0.30" },
     { name = "hypothesis", marker = "extra == 'dev'" },
     { name = "mypy", marker = "extra == 'dev'" },

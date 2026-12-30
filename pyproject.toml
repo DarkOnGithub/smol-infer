@@ -9,7 +9,9 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "fla-core>=0.6.2",
     "flashinfer-python>=0.7.8",
+    "gguf>=0.10.0",
     "huggingface-hub>=0.30",
     "numpy>=2.5.3",
     "psutil>=7.2.2",
@@ -30,5 +32,15 @@ dev = [
     "mypy",
 ]
 
+[project.scripts]
+bench-batching = "benchmarks.continuous_batching:main"
+bench-hf = "benchmarks.compare_hf:main"
+bench-engines = "benchmarks.compare_engines:main"
+bench-speculation = "benchmarks.speculative_decoding:main"
+
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "."]
+include = ["smol_infer*", "benchmarks*", "tools*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

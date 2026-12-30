@@ -19,6 +19,7 @@ CACHE_BLOCK_SIZE = 16
 
 def main() -> None:
     model_id = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_MODEL_ID
+    gguf = sys.argv[2] if len(sys.argv) > 2 else None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
@@ -26,7 +27,7 @@ def main() -> None:
         dtype = torch.float32
 
     tokenizer = cast(PreTrainedTokenizerBase, AutoTokenizer.from_pretrained(model_id))
-    model = load_model(model_id, device, dtype)
+    model = load_model(model_id, device, dtype, gguf=gguf)
 
     prompt = tokenizer.apply_chat_template(
         [{"role": "user", "content": "Explain how caching speeds up decoding."}],
