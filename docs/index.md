@@ -9,6 +9,7 @@ The engine provides continuous text generation, request cache management, and re
 | [Backends and kernels](backends.md) | Kernel dispatch, reference tensor operations, or adding a backend. |
 | [Quantized weights](quantization.md) | GGUF loading, the packed weight format, quantized layers, or adding a tensor type. |
 | [Telemetry and logging](telemetry.md) | Forward or cache measurements, kernel profiling, or log messages. |
+| [HTTP server](server.md) | The OpenAI-compatible API, driving the engine from asyncio, or streaming text. |
 
 ## Execution boundary
 
