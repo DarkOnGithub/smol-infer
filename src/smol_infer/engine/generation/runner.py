@@ -13,13 +13,14 @@ from torch import Tensor
 
 from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
+from smol_infer.engine.cache.context import CacheContext
 from smol_infer.engine.cache.metadata import CacheMetadata
-from smol_infer.engine.generation.decode_graphs import DecodeGraphs, DecodeRun
-from smol_infer.engine.generation.drafting import (
-    Drafter,
+from smol_infer.engine.generation.decode_graphs import (
+    DecodeGraphs,
+    DecodeRun,
     can_record,
-    decode_forward,
 )
+from smol_infer.engine.generation.drafting import Drafter
 from smol_infer.engine.generation.prefill_graphs import PrefillGraphs
 from smol_infer.engine.generation.request import BatchPlan, ForwardKind, RequestState
 from smol_infer.engine.generation.sampling import (
@@ -31,6 +32,16 @@ from smol_infer.model.forward_context import ForwardContext
 from smol_infer.telemetry import CacheRecord, Timer
 
 logger = logging.getLogger(__name__)
+
+
+def _decode_forward(
+    model: BaseModel, input_ids: Tensor, positions: Tensor, context: CacheContext
+) -> tuple[Tensor, Tensor]:
+    """Return the logits and hidden states of every token."""
+    hidden_states = model(
+        input_ids, positions, forward_context=ForwardContext(cache=context)
+    )
+    return model.compute_logits(hidden_states), hidden_states
 
 
 @dataclass(slots=True)
@@ -116,7 +127,7 @@ class ModelRunner:
                 model.supports_device_graphs,
             )
         self.decode_graphs = DecodeGraphs(
-            partial(decode_forward, model), cache_manager, record=record
+            partial(_decode_forward, model), cache_manager, record=record
         )
         self.prefill_graphs = PrefillGraphs(model, cache_manager) if record else None
         self.drafter = drafter

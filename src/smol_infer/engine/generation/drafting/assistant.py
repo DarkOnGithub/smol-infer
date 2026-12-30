@@ -14,8 +14,8 @@ from smol_infer.device import upload
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.context import CacheContext
 from smol_infer.engine.cache.metadata import CacheMetadata
-from smol_infer.engine.generation.decode_graphs import DecodeGraphs
-from smol_infer.engine.generation.drafting import MAX_DRAFT_TOKENS, can_record
+from smol_infer.engine.generation.decode_graphs import DecodeGraphs, can_record
+from smol_infer.engine.generation.drafting.base import MAX_DRAFT_TOKENS
 from smol_infer.engine.generation.request import RequestState, WorkItem
 from smol_infer.engine.generation.sampling import SamplingInputs, sample_tokens
 from smol_infer.model.base_model import BaseModel

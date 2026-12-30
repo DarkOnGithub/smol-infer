@@ -13,6 +13,7 @@ from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.cache.context import CacheContext, DecodeShape, RecurrentCall
 from smol_infer.engine.cache.metadata import CacheMetadata, FullCacheGroupMetadata
 from smol_infer.engine.cache.segments import borrow, without_garbage_collection
+from smol_infer.model.base_model import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,11 @@ MIN_BLOCKS = 16
 
 # Called as ``forward(input_ids, positions, context, *inputs)``.
 type DecodeForward = Callable[..., tuple[Tensor, ...]]
+
+
+def can_record(model: BaseModel, device_graphs: bool) -> bool:
+    device = next(model.parameters()).device
+    return device_graphs and device.type == "cuda" and model.supports_device_graphs
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from smol_infer.engine.generation.assistant_drafting import AssistantDrafter
-from smol_infer.engine.generation.block_drafting import BlockDrafter
-from smol_infer.engine.generation.drafting import Drafter, MTPDrafter
+from smol_infer.engine.generation.drafting.assistant import AssistantDrafter
+from smol_infer.engine.generation.drafting.base import Drafter
+from smol_infer.engine.generation.drafting.block import BlockDrafter
+from smol_infer.engine.generation.drafting.mtp import MTPDrafter
 from smol_infer.model.base_model import BaseModel
 
 
