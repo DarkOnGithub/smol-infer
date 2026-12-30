@@ -1,17 +1,15 @@
 """Serve one model over an OpenAI-compatible HTTP API."""
 
 import argparse
-from typing import cast
 
 import uvicorn
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.device import default_device
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.generation import GenerationEngine
-from smol_infer.model import load_model
+from smol_infer.model import load_model, load_tokenizer
 from smol_infer.server.app import create_app
 
 CACHE_BLOCK_SIZE = 16
@@ -39,12 +37,18 @@ def main() -> None:
     parser.add_argument(
         "--prefix-caching", action=argparse.BooleanOptionalAction, default=True
     )
+    parser.add_argument(
+        "--state-snapshots",
+        type=int,
+        default=32,
+        help="recurrent states saved for prefix caching; each can take over 50 MB",
+    )
     args = parser.parse_args()
     if args.cache_tokens < args.max_seq_len:
         parser.error("--cache-tokens must be at least --max-seq-len")
 
     device, dtype = default_device()
-    tokenizer = cast(PreTrainedTokenizerBase, AutoTokenizer.from_pretrained(args.model))
+    tokenizer = load_tokenizer(args.model)
     model = load_model(args.model, device, dtype, gguf=args.gguf)
     engine = GenerationEngine(
         model,
@@ -55,6 +59,7 @@ def main() -> None:
                 block_size=CACHE_BLOCK_SIZE,
                 max_requests=args.max_requests,
                 enable_prefix_caching=args.prefix_caching,
+                num_state_snapshots=args.state_snapshots,
             ),
             device=device,
         ),

@@ -13,9 +13,8 @@ import argparse
 import gc
 
 import torch
-from transformers import AutoTokenizer
 
-from smol_infer.model import registered_models
+from smol_infer.model import load_tokenizer, registered_models
 from smol_infer.telemetry import Telemetry, kernel_records
 from tools.hf import load_with_reference
 from tools.perf import compare, engine_generator, hf_generator
@@ -54,7 +53,7 @@ def list_models() -> str:
 
 def bench_model(model_id: str, args: argparse.Namespace) -> None:
     hf, models = load_with_reference(model_id, args.device, args.dtype)
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = load_tokenizer(model_id)
     generators = {"hf": hf_generator(hf)} | {
         name: engine_generator(
             model,

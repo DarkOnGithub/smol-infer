@@ -18,6 +18,7 @@ from smol_infer.model.registry import (
     registered_models,
     resolve_model,
 )
+from smol_infer.model.tokenizer import load_tokenizer
 
 __all__ = [
     "BaseModel",
@@ -33,6 +34,7 @@ __all__ = [
     "TransformersModel",
     "is_registered",
     "load_model",
+    "load_tokenizer",
     "register_model",
     "registered_models",
     "resolve_model",

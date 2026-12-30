@@ -11,7 +11,6 @@ from collections.abc import Callable, Sequence
 from time import perf_counter
 
 import torch
-from transformers import AutoTokenizer
 
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.config.scheduler_config import SchedulerConfig
@@ -21,7 +20,7 @@ from smol_infer.engine.generation import (
     GenerationEngine,
     create_drafter,
 )
-from smol_infer.model import BaseModel, load_model
+from smol_infer.model import BaseModel, load_model, load_tokenizer
 
 PROMPTS = [
     "Explain how a hash map works and when it is slow.",
@@ -98,7 +97,7 @@ def main() -> None:
     args = parser.parse_args()
 
     device, dtype = torch.device("cuda"), torch.bfloat16
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    tokenizer = load_tokenizer(args.model)
     prompts = [
         tokenizer(
             tokenizer.apply_chat_template(

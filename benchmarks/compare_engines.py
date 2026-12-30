@@ -26,10 +26,9 @@ from pathlib import Path
 from statistics import median, quantiles
 from sysconfig import get_path
 
-from transformers import AutoTokenizer
-
 from benchmarks.compare_hf import make_prompts
 from benchmarks.engine_worker import ENGINES, Limits
+from smol_infer.model import load_tokenizer
 from tools.report import format_table
 
 ROOT = Path(__file__).parent
@@ -99,6 +98,19 @@ class Workload:
     @property
     def name(self) -> str:
         return f"{self.requests} x {self.prompt or 'mixed'}"
+
+    @property
+    def cache_tokens(self) -> int:
+        """Tokens to cache if every request runs at once."""
+        lengths = (
+            [
+                MIXED_LENGTHS[index % len(MIXED_LENGTHS)]
+                for index in range(self.requests)
+            ]
+            if self.prompt is None
+            else [self.prompt] * self.requests
+        )
+        return sum(lengths) + self.requests * self.new_tokens
 
     def prompts(self, tokenizer) -> list[list[int]]:
         if self.prompt is not None:
@@ -212,7 +224,9 @@ def run_engine(
                         summary["acceptance"] = reply["accepted"] / reply["drafted"]
                     runs.append((summary, reply["tokens"]))
                 else:
-                    clock, temperature = query_gpu("clocks.sm,temperature.gpu")
+                    clock, temperature, memory = query_gpu(
+                        "clocks.sm,temperature.gpu,memory.used"
+                    )
                     runs = sorted(runs[1:], key=lambda run: run[0]["seconds"])
                     result, tokens = runs[repeats // 2]
                     yield (
@@ -227,6 +241,8 @@ def run_engine(
                             "version": version,
                             "clock_mhz": int(clock),
                             "temperature": int(temperature),
+                            # Of the whole GPU, including weights and unused cache.
+                            "memory_mib": int(memory),
                         },
                     )
         finally:
@@ -347,6 +363,11 @@ def main() -> None:
     parser.add_argument(
         "--token-budget", type=int, default=4096, help="most tokens per forward"
     )
+    parser.add_argument(
+        "--cache-tokens",
+        type=int,
+        help="limit our cache, and skip workloads that need more tokens at once",
+    )
     parser.add_argument("--history", type=Path, default=ROOT / "results/engines.jsonl")
     parser.add_argument("--vllm-python", default=str(TOOLS / "vllm/bin/python"))
     parser.add_argument(
@@ -392,6 +413,8 @@ def main() -> None:
     if args.mixed:
         workloads.append(Workload(args.mixed, None, args.new_tokens))
         longest = max(longest, *MIXED_LENGTHS)
+    if args.cache_tokens is not None:
+        workloads = [x for x in workloads if x.cache_tokens <= args.cache_tokens]
     limits = Limits(
         model=args.model,
         max_requests=max(args.requests),
@@ -403,6 +426,7 @@ def main() -> None:
         llama_server=args.llama_server,
         ubatch=args.ubatch,
         gpu_memory=args.vllm_gpu_memory,
+        cache_tokens=args.cache_tokens,
     )
     setup = {
         "gpu": query_gpu("name")[0],
@@ -416,7 +440,7 @@ def main() -> None:
     history = [json.loads(line) for line in args.history.read_text().splitlines()]
 
     if args.engines:
-        tokenizer = AutoTokenizer.from_pretrained(args.model)
+        tokenizer = load_tokenizer(args.model)
         prepared = [
             (
                 workload,
@@ -462,7 +486,8 @@ def main() -> None:
                 print(
                     f"{label}, {workload.name}: {row['seconds']:.2f} s "
                     f"[{low:.2f}, {high:.2f}], {row['clock_mhz']} MHz, "
-                    f"{row['temperature']} C, {row['matching']:.0%} same tokens",
+                    f"{row['temperature']} C, {row['memory_mib']} MiB, "
+                    f"{row['matching']:.0%} same tokens",
                     flush=True,
                 )
         print()

@@ -51,6 +51,8 @@ class Limits:
     gpu_memory: float
     # Tokens the model's MTP head drafts per step; 0 turns speculation off.
     drafts: int = 0
+    # Most tokens in our cache; None fits every request at its longest.
+    cache_tokens: int | None = None
 
 
 def smol_engine(limits: Limits) -> tuple[Run, str]:
@@ -75,6 +77,8 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
     )
     longest = limits.max_seq_len + limits.drafts
     blocks = limits.max_requests * -(-longest // block_size)
+    if limits.cache_tokens is not None:
+        blocks = min(blocks, limits.cache_tokens // block_size)
     engine = GenerationEngine(
         model,
         CacheManager(
@@ -109,13 +113,23 @@ def smol_engine(limits: Limits) -> tuple[Run, str]:
             engine.submit(str(index), prompt, new_tokens)
             for index, prompt in enumerate(prompts)
         ]
-        while engine.has_pending:
-            outputs = engine.step()
-            now = perf_counter() - start
-            for output in outputs:
-                index = int(output.request_id)
-                tokens[index].append(output.token_id)
-                times[index].append(now)
+        try:
+            while engine.has_pending:
+                outputs = engine.step()
+                now = perf_counter() - start
+                for output in outputs:
+                    index = int(output.request_id)
+                    tokens[index].append(output.token_id)
+                    times[index].append(now)
+        except torch.OutOfMemoryError:
+            # Later, smaller workloads can still run once these are gone.
+            for index in range(len(prompts)):
+                engine.cancel(str(index))
+            # A forward in flight keeps its requests until it retires.
+            while engine.has_pending:
+                engine.step()
+            torch.cuda.empty_cache()
+            raise
         if not limits.drafts:
             return tokens, times, None
         drafted = sum(state.stats.drafted_tokens for state in states)

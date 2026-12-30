@@ -1,8 +1,5 @@
 import sys
 from math import ceil
-from typing import cast
-
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.config.scheduler_config import SchedulerConfig
@@ -10,7 +7,7 @@ from smol_infer.config.utils import get_stop_token_ids
 from smol_infer.device import default_device
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.generation import GenerationEngine
-from smol_infer.model import load_model
+from smol_infer.model import load_model, load_tokenizer
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
 MAX_NEW_TOKENS = 32
@@ -21,7 +18,7 @@ def main() -> None:
     model_id = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_MODEL_ID
     gguf = sys.argv[2] if len(sys.argv) > 2 else None
     device, dtype = default_device()
-    tokenizer = cast(PreTrainedTokenizerBase, AutoTokenizer.from_pretrained(model_id))
+    tokenizer = load_tokenizer(model_id)
     model = load_model(model_id, device, dtype, gguf=gguf)
 
     prompt = tokenizer.apply_chat_template(
