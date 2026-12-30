@@ -225,6 +225,8 @@ def _unpack_kernel(
     ROWS,
     ROW_SCALES,
     COLUMNS,
+    matrix_codes,
+    matrix_scales,
     BITS: tl.constexpr,
     SCALE_FORMAT: tl.constexpr,
     SCALE_ROWS: tl.constexpr,
@@ -237,10 +239,14 @@ def _unpack_kernel(
     row = tl.program_id(0).to(tl.int64) * BR + tl.arange(0, BR)
     row = tl.minimum(row, ROWS - 1)
     chunk = tl.program_id(1)
+    matrix = tl.program_id(2).to(tl.int64)
+    codes += matrix * matrix_codes
+    scale += matrix * matrix_scales
+    output += matrix * ROWS * COLUMNS
     column = tl.arange(0, G)[None, :]
     matrix_factor = REBIAS
     if HAS_FACTOR:
-        matrix_factor *= tl.load(factor)
+        matrix_factor *= tl.load(factor + matrix)
     nibbles = 0
     if BITS == 4:
         nibbles = tl.load(codes + (chunk * ROWS + row[:, None]) * G + column)
@@ -284,16 +290,19 @@ def _format(weight: BlockFloatWeight) -> dict[str, Any]:
     }
 
 
-def _unpack(weight: BlockFloatWeight, dtype: torch.dtype) -> Tensor:
+def unpack_block_float(weight: BlockFloatWeight, dtype: torch.dtype) -> Tensor:
     """Do the same as ``weight.dequantize(dtype)`` in one pass over the memory."""
     rows, columns = weight.rows, weight.columns
-    output = weight.codes.new_empty((rows, columns), dtype=dtype)
-    _unpack_kernel[(triton.cdiv(rows, _BLOCK_ROWS), columns // (2 * GROUP))](
+    output = weight.codes.new_empty(weight.shape, dtype=dtype)
+    matrices = output.shape[:-2].numel()
+    _unpack_kernel[(triton.cdiv(rows, _BLOCK_ROWS), columns // (2 * GROUP), matrices)](
         *_tensors(weight),
         output,
         rows,
         weight.scale.shape[-1],
         columns,
+        weight.codes.shape[-3:].numel(),
+        weight.scale.shape[-2:].numel(),
         **_format(weight),
         BR=_BLOCK_ROWS,
         num_warps=2,
@@ -364,7 +373,7 @@ def triton_block_float_linear(x: Tensor, weight: BlockFloatWeight) -> Tensor:
     if tokens > _MAX_DIRECT_TOKENS and (
         weight.rows * weight.columns <= MAX_SCRATCH_WEIGHTS
     ):
-        return F.linear(x, _unpack(weight, x.dtype))
+        return F.linear(x, unpack_block_float(weight, x.dtype))
     block_tokens = 1 if tokens == 1 else 16 if tokens <= 16 else 64
     return _multiply(x, weight, tokens, block_tokens)
 
@@ -377,7 +386,6 @@ def block_float_expert_linear(
 
     ``weight`` is a stack. Pair ``p`` reads row ``p // fan_out`` of ``x``, whose rows
     must be contiguous. Returns ``[pairs, rows]`` in pair order and the dtype of
-    ``x``. Weights are unpacked in registers, however many pairs there are,
-    because a stack is too large to unpack in memory.
+    ``x``. Weights are unpacked in registers, again for each block.
     """
     return _multiply(x, weight, x.shape[0] * fan_out, blocks.size, fan_out, blocks)

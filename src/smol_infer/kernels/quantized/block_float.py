@@ -60,8 +60,8 @@ class BlockFloatWeight:
         parts = (self.codes, self.scale, self.factor)
         return sum(part.nbytes for part in parts if part is not None)
 
-    def __getitem__(self, expert: int) -> BlockFloatWeight:
-        """Return one matrix of a stack, without copying."""
+    def __getitem__(self, expert: int | slice) -> BlockFloatWeight:
+        """Return one matrix of a stack, or a smaller stack, without copying."""
         return BlockFloatWeight(
             self.bits,
             self.codes[expert],

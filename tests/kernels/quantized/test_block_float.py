@@ -5,7 +5,7 @@ from transformers.core_model_loading import Inkling2LoopDequantizeExperts
 from transformers.integrations.finegrained_fp8 import _dequantize_fp8_weight
 
 from smol_infer.kernels import use_kernel
-from smol_infer.kernels.moe import group_by_expert
+from smol_infer.kernels.moe import experts_triton, group_by_expert
 from smol_infer.kernels.quantized import block_float_expert_linear, pack_block_float
 
 requires_cuda = pytest.mark.skipif(
@@ -129,3 +129,25 @@ def test_expert_linear_matches_unpacked_weights(fan_out, size, weight_format, dt
     inputs = x.repeat_interleave(fan_out, 0)
     dense = packed.dequantize(dtype)[choices[:, 0]]
     assert_products_match(actual, inputs, dense, dtype)
+
+
+# Scratch memory for two matrices divides five experts into uneven groups.
+@requires_cuda
+@pytest.mark.parametrize("weight_format", FORMATS)
+@torch.inference_mode()
+def test_experts_unpacked_in_groups_match_the_reference(weight_format, monkeypatch):
+    experts, tokens, dim, inner = 5, 400, 576, 128
+    monkeypatch.setattr(experts_triton, "MAX_SCRATCH_WEIGHTS", 2 * 2 * inner * dim)
+    monkeypatch.setattr(experts_triton, "_MIN_UNPACKED_PAIRS", {4: 1, 8: 1})
+    gate_up, _ = make_weight(weight_format, experts, 2 * inner, dim, device="cuda")
+    down, _ = make_weight(weight_format, experts, dim, inner, device="cuda")
+    generator = torch.Generator("cuda").manual_seed(0)
+    x = torch.randn(tokens, dim, generator=generator, device="cuda").bfloat16()
+    # The third expert stays unused.
+    scores = torch.rand(tokens, experts, generator=generator, device="cuda")
+    scores[:, 2] = -1
+    weights, index = scores.topk(2)
+    inputs = (x, index, weights, gate_up, down, lambda gate, up: gate.sigmoid() * up)
+    expected = use_kernel("moe_experts", "cuda", "torch")(*inputs).float()
+    actual = use_kernel("moe_experts", "cuda", "triton")(*inputs).float()
+    assert (actual - expected).norm() / expected.norm() < 1e-2

@@ -8,16 +8,26 @@ from torch import Tensor
 from smol_infer.kernels.moe.blocks import ExpertBlocks, group_by_expert
 from smol_infer.kernels.moe.experts import ExpertWeight, GatedActivation
 from smol_infer.kernels.quantized import (
+    BlockFloatWeight,
     QuantizedStack,
     block_float_expert_linear,
     quantized_expert_linear,
+    unpack_block_float,
 )
+from smol_infer.kernels.quantized.linear_triton import MAX_SCRATCH_WEIGHTS
 from smol_infer.kernels.registry import register_kernel
 from smol_infer.telemetry import profiled
 
 # Up to this many pairs of a token and an expert, few pairs share an expert, and
 # reading weights takes longer than multiplying them.
 _MAX_SINGLE_PAIRS = 64
+# From this many pairs per expert on average, unpacking weights of so many bits once
+# to scratch memory beats doing it for each block. The fewer bits, the more
+# arithmetic a loaded byte costs. Tuned on an A100. An RTX 3070 only breaks even at
+# 256 pairs, but such GPUs cannot hold the models that this is for.
+_MIN_UNPACKED_PAIRS = {4: 64, 8: 256}
+# Blocks of unpacked weights only cost memory reads, so larger ones pay off.
+_UNPACKED_BLOCK_SIZE = 64
 
 
 @triton.jit
@@ -70,14 +80,20 @@ def _block_kernel(
     x_stride,
     ROWS,
     COLUMNS,
+    FIRST_EXPERT,
+    NUM_EXPERTS,
     BP: tl.constexpr,
     BR: tl.constexpr,
     BC: tl.constexpr,
 ):
-    """Multiply a block of pairs that share an expert."""
+    """Multiply a block of pairs that share an expert, if ``weight`` has it.
+
+    ``weight`` holds the matrices of ``NUM_EXPERTS`` experts from ``FIRST_EXPERT``.
+    """
     block = tl.program_id(0)
     size = tl.load(count + block)
-    if size == 0:
+    matrix_index = tl.load(expert + block).to(tl.int64) - FIRST_EXPERT
+    if (size == 0) | (matrix_index < 0) | (matrix_index >= NUM_EXPERTS):
         return
     index = tl.arange(0, BP)
     pair_mask = index < size
@@ -86,7 +102,7 @@ def _block_kernel(
     row = tl.program_id(1) * BR + tl.arange(0, BR)
     row_mask = row < ROWS
     x_rows = x + (pair // FAN_OUT)[:, None] * x_stride
-    matrix = weight + tl.load(expert + block).to(tl.int64) * ROWS * COLUMNS
+    matrix = weight + matrix_index * ROWS * COLUMNS
     sums = tl.zeros((BP, BR), dtype=tl.float32)
     for start in range(0, COLUMNS, BC):
         column = (start + tl.arange(0, BC))[None, :]
@@ -162,6 +178,20 @@ def _dense_expert_linear(
             num_stages=2,
         )
         return output
+    _multiply_blocks(x, weight, 0, blocks, output, fan_out)
+    return output
+
+
+def _multiply_blocks(
+    x: Tensor,
+    weight: Tensor,
+    first_expert: int,
+    blocks: ExpertBlocks,
+    output: Tensor,
+    fan_out: int,
+) -> None:
+    """Fill the rows of ``output`` whose experts ``weight`` has."""
+    num_experts, rows, columns = weight.shape
     _block_kernel[(blocks.expert.shape[0], triton.cdiv(rows, 64))](
         x,
         weight,
@@ -174,13 +204,38 @@ def _dense_expert_linear(
         x.stride(0),
         rows,
         columns,
+        first_expert,
+        num_experts,
         BP=blocks.size,
         BR=64,
         BC=64,
         num_warps=4,
         num_stages=3,
     )
+
+
+def _unpacked_expert_linear(
+    x: Tensor, weight: BlockFloatWeight, blocks: ExpertBlocks, fan_out: int
+) -> Tensor:
+    """Unpack each expert once, as many at a time as fit in scratch memory.
+
+    A launch skips the blocks of all other experts, because their number is only
+    known on the device.
+    """
+    num_experts, rows, columns = weight.shape
+    group = max(1, MAX_SCRATCH_WEIGHTS // (rows * columns))
+    output = x.new_empty((x.shape[0] * fan_out, rows))
+    for first in range(0, num_experts, group):
+        matrices = unpack_block_float(weight[first : first + group], x.dtype)
+        _multiply_blocks(x, matrices, first, blocks, output, fan_out)
     return output
+
+
+def _unpacks_once(weight: ExpertWeight, pairs: int) -> bool:
+    return (
+        isinstance(weight, BlockFloatWeight)
+        and pairs >= _MIN_UNPACKED_PAIRS[weight.bits] * weight.shape[0]
+    )
 
 
 def _expert_linear(
@@ -190,6 +245,8 @@ def _expert_linear(
         return _dense_expert_linear(x, weight, blocks, fan_out)
     if isinstance(weight, QuantizedStack):
         return quantized_expert_linear(x, weight, blocks, fan_out)
+    if _unpacks_once(weight, x.shape[0] * fan_out):
+        return _unpacked_expert_linear(x, weight, blocks, fan_out)
     return block_float_expert_linear(x, weight, blocks, fan_out)
 
 
@@ -225,7 +282,10 @@ def triton_moe_experts(
     tokens, dim = hidden.shape
     top_k = top_k_index.shape[1]
     num_experts = gate_up.shape[0]
-    size = _block_size(tokens * top_k, num_experts)
+    if _unpacks_once(gate_up, tokens * top_k):
+        size = _UNPACKED_BLOCK_SIZE
+    else:
+        size = _block_size(tokens * top_k, num_experts)
     blocks = group_by_expert(top_k_index, num_experts, size)
 
     gate, up = _expert_linear(hidden, gate_up, blocks, top_k).chunk(2, dim=-1)

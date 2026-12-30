@@ -6,6 +6,7 @@ from smol_infer.kernels.quantized.block_float import (
 from smol_infer.kernels.quantized.block_float_triton import (
     block_float_expert_linear,
     triton_block_float_linear,
+    unpack_block_float,
 )
 from smol_infer.kernels.quantized.linear import quantized_linear
 from smol_infer.kernels.quantized.linear_int8 import int8_quantized_linear
@@ -32,4 +33,5 @@ __all__ = [
     "quantized_linear",
     "triton_block_float_linear",
     "triton_quantized_linear",
+    "unpack_block_float",
 ]
