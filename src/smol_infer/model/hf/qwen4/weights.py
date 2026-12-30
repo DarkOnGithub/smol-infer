@@ -77,8 +77,8 @@ def load_qwen4(
             experts.add(match, checkpoint.get_tensor(name))
         elif parameter.endswith(".ngram_embedding.weight_scale"):
             path_, _, _ = parameter.rpartition(".")
-            table = _fp8_table(model, path_)
-            scale = checkpoint.get_tensor(name).to(table_device, dtype)
+            table = _fp8_table(model, path_, dtype)
+            scale = checkpoint.get_tensor(name).to(table_device, torch.float32)
             table.weight_scale = nn.Parameter(scale, requires_grad=False)
         else:
             tensor = checkpoint.get_tensor(name)
@@ -166,12 +166,31 @@ def _install(model: nn.Module, name: str, tensor: Tensor, dtype: torch.dtype) ->
     setattr(owner, attribute, tensor)
 
 
-def _fp8_table(model: nn.Module, path: str) -> FP8Embedding:
-    """Return the FP8 table at ``path``, which replaces a dense one if needed."""
+class _FP8Table(FP8Embedding):
+    """An FP8 table whose float32 scale does not decide the dtype of lookups.
+
+    Hugging Face's returns that of the scale, which would then have to be rounded
+    to the model's.
+    """
+
+    def __init__(self, rows: int, columns: int, dtype: torch.dtype) -> None:
+        super().__init__(rows, columns)
+        self._output_dtype = dtype
+
+    def forward(self, input: Tensor) -> Tensor:
+        rows = nn.Embedding.forward(self, input)
+        return (rows.float() * self.weight_scale).to(self._output_dtype)
+
+
+def _fp8_table(model: nn.Module, path: str, dtype: torch.dtype) -> _FP8Table:
+    """Return the FP8 table at ``path``, which replaces a dense one if needed.
+
+    Its lookups return ``dtype``.
+    """
     table: Any = model.get_submodule(path)
-    if not isinstance(table, FP8Embedding):
+    if not isinstance(table, _FP8Table):
         with torch.device("meta"):
-            table = FP8Embedding(table.num_embeddings, table.embedding_dim)
+            table = _FP8Table(table.num_embeddings, table.embedding_dim, dtype)
         model.set_submodule(path, table)
     return table
 
@@ -186,7 +205,7 @@ def _fill_table(
 ) -> None:
     """Copy one of the table's equally long shards into place."""
     if rows.dtype == torch.float8_e4m3fn:
-        table: Any = _fp8_table(model, path)
+        table: Any = _fp8_table(model, path, dtype)
         dtype = rows.dtype
     else:
         table = model.get_submodule(path)

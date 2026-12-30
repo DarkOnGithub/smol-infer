@@ -20,6 +20,7 @@ from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.engine.cache.cache_manager import CacheManager
 from smol_infer.engine.generation import GenerationEngine, MTPDrafter
 from smol_infer.model import ForwardContext, TransformersModel
+from smol_infer.model.hf.qwen4.adapter import NGramTable
 from smol_infer.model.hf.qwen4.weights import load_qwen4, load_qwen4_mtp
 from smol_infer.telemetry import kernel_records
 from tests.engine.test_speculation import PROMPTS, generate, make_drafter
@@ -367,7 +368,7 @@ def _save_checkpoint(model, path, quantized, head=None):
     for name, tensor in _checkpoint_weights(model, head):
         if "ngram_embedding.weight" in name:
             if quantized:
-                scale = torch.tensor([0.125])
+                scale = torch.tensor([0.0123])  # Not exact in bfloat16.
                 codes = (tensor / scale).to(torch.float8_e4m3fn)
                 tensor.copy_(codes.float() * scale)
                 tensors[name.replace(".weight", ".weight_scale")] = scale
@@ -416,6 +417,33 @@ def test_checkpoints_load_without_unpacking(quantized, device, tmp_path):
     sequences = [random_tokens(sum(sizes), device) for sizes in CHUNK_SIZES]
     for actual, tokens in zip(packed_logits(model, sequences, CHUNK_SIZES), sequences):
         assert_matches(actual, hf, tokens)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_fp8_table_lookups_round_once_to_bfloat16(device, tmp_path):
+    hf = build()
+    _save_checkpoint(hf, tmp_path, quantized=True)
+    device = torch.device(device)
+    loaded = load_qwen4(str(tmp_path), hf.config, device, torch.bfloat16)
+    expected, actual = (x.model.layers[1].ple.ple_embedding for x in (hf, loaded))
+
+    # Hugging Face's forward, which the adapter runs once, uses the module itself.
+    rows = torch.arange(expected.ngram_embedding.num_embeddings)
+    values = expected.ngram_embedding(rows).bfloat16()
+    torch.testing.assert_close(actual.ngram_embedding(rows), values, rtol=0, atol=0)
+
+    history = torch.arange(80).view(2, 40) * 7 % 50
+    features = NGramTable(expected, torch.device("cpu"), torch.float32).embed(history)
+    device = loaded.model.embed_tokens.weight.device
+    table = NGramTable(actual, device, torch.bfloat16)
+    torch.testing.assert_close(
+        table.embed(history.to(device)).cpu(), features.bfloat16(), rtol=0, atol=0
+    )
+
+    model = TransformersModel(loaded)
+    logits = packed_logits(model, [random_tokens(5, device)], [[5]])[0]
+    assert logits.isfinite().all()
 
 
 def build_with_mtp(device="cpu"):

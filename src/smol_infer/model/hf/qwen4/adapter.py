@@ -349,7 +349,7 @@ class WindowLayer(EngineLayer):
 def _adapt_ngrams(ple: Any, device: torch.device) -> list[EngineLayer]:
     """Keep the tokens and convolution inputs of requests in a pack apart."""
     embedding, conv = ple.ple_embedding, ple.conv1d
-    table = NGramTable(embedding, device)
+    table = NGramTable(embedding, device, conv.weight.dtype)
     tokens = WindowLayer(embedding.context_len, (), torch.long, table.embed)
 
     def convolve(history: Tensor) -> Tensor:
@@ -385,8 +385,10 @@ class NGramTable:
     does not take part, so lookups neither wait for it nor prevent device graphs.
     """
 
-    def __init__(self, module: Any, device: torch.device) -> None:
+    def __init__(self, module: Any, device: torch.device, dtype: torch.dtype) -> None:
+        """Serve ``module``'s table. Scaled FP8 rows are rounded once, to ``dtype``."""
         self._module = module
+        self._output_dtype = dtype
         embedding = module.ngram_embedding
         weight = embedding.weight
         self._dtype = weight.dtype
@@ -425,7 +427,7 @@ class NGramTable:
         rows = rows + module.ngram_heads_offsets.view(heads)
         features = self._rows.index_select(0, rows.flatten()).view(self._dtype)
         if self._scale is not None:
-            features = features.to(self._scale.dtype) * self._scale
+            features = (features.float() * self._scale).to(self._output_dtype)
         return features.view(*token.shape, -1)
 
 
