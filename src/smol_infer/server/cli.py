@@ -1,0 +1,71 @@
+"""Serve one model over an OpenAI-compatible HTTP API."""
+
+import argparse
+from typing import cast
+
+import uvicorn
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
+
+from smol_infer.config.cache_config import CacheConfig
+from smol_infer.config.scheduler_config import SchedulerConfig
+from smol_infer.device import default_device
+from smol_infer.engine.cache.cache_manager import CacheManager
+from smol_infer.engine.generation import GenerationEngine
+from smol_infer.model import load_model
+from smol_infer.server.app import create_app
+
+CACHE_BLOCK_SIZE = 16
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
+    parser.add_argument(
+        "model", nargs="?", default="Qwen/Qwen3.5-0.8B", help="hub ID or local path"
+    )
+    parser.add_argument("--gguf", help="take the weights from this GGUF file")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--max-seq-len", type=int, default=4096, help="prompt and output tokens"
+    )
+    parser.add_argument(
+        "--max-requests", type=int, default=8, help="requests generating at once"
+    )
+    parser.add_argument(
+        "--cache-tokens", type=int, default=16384, help="shared by all requests"
+    )
+    parser.add_argument(
+        "--prefix-caching", action=argparse.BooleanOptionalAction, default=True
+    )
+    args = parser.parse_args()
+    if args.cache_tokens < args.max_seq_len:
+        parser.error("--cache-tokens must be at least --max-seq-len")
+
+    device, dtype = default_device()
+    tokenizer = cast(PreTrainedTokenizerBase, AutoTokenizer.from_pretrained(args.model))
+    model = load_model(args.model, device, dtype, gguf=args.gguf)
+    engine = GenerationEngine(
+        model,
+        CacheManager(
+            model.cache_layers(),
+            CacheConfig(
+                num_blocks=-(-args.cache_tokens // CACHE_BLOCK_SIZE),
+                block_size=CACHE_BLOCK_SIZE,
+                max_requests=args.max_requests,
+                enable_prefix_caching=args.prefix_caching,
+            ),
+            device=device,
+        ),
+        SchedulerConfig(
+            max_active_requests=args.max_requests, max_seq_len=args.max_seq_len
+        ),
+    )
+    app = create_app(engine, tokenizer, args.model)
+    # Do not let an open stream hold up Ctrl+C.
+    uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=3)
+
+
+if __name__ == "__main__":
+    main()
