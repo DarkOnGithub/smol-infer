@@ -1,6 +1,7 @@
 """Serve one model over an OpenAI-compatible HTTP API."""
 
 import argparse
+import os
 
 import uvicorn
 
@@ -17,7 +18,9 @@ CACHE_BLOCK_SIZE = 16
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+        description=__doc__,
+        epilog="Set SMOL_API_KEY to require that key from clients.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
         "model", nargs="?", default="Qwen/Qwen3.5-0.8B", help="hub ID or local path"
@@ -67,7 +70,7 @@ def main() -> None:
             max_active_requests=args.max_requests, max_seq_len=args.max_seq_len
         ),
     )
-    app = create_app(engine, tokenizer, args.model)
+    app = create_app(engine, tokenizer, args.model, os.environ.get("SMOL_API_KEY"))
     # Do not let an open stream hold up Ctrl+C.
     uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=3)
 

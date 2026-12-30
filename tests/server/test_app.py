@@ -50,6 +50,17 @@ def client(engine):
         yield client
 
 
+def test_api_key_is_required_if_set(engine):
+    app = create_app(engine, make_tokenizer(), "tiny", api_key="secret")
+    with TestClient(app) as client:
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            assert client.get("/v1/models", headers=headers).status_code == 401
+            response = client.post(TEXT, json=body(prompt="a"), headers=headers)
+            assert response.status_code == 401
+        headers = {"Authorization": "Bearer secret"}
+        assert client.get("/v1/models", headers=headers).status_code == 200
+
+
 def body(**fields):
     return {"model": "tiny", "temperature": 0, **fields}
 

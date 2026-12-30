@@ -7,11 +7,12 @@ import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
+from secrets import compare_digest
 from time import time
 from typing import Any, cast
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from jinja2 import TemplateError
@@ -67,9 +68,15 @@ COMPLETION = ResponseFormat(
 
 
 def create_app(
-    engine: GenerationEngine, tokenizer: PreTrainedTokenizerBase, model_name: str
+    engine: GenerationEngine,
+    tokenizer: PreTrainedTokenizerBase,
+    model_name: str,
+    api_key: str | None = None,
 ) -> FastAPI:
-    """Serve ``engine`` as ``model_name``. The app owns it, and closes it on exit."""
+    """Serve ``engine`` as ``model_name``. The app owns it, and closes it on exit.
+
+    With ``api_key``, every endpoint requires it as a bearer token.
+    """
     async_engine = AsyncEngine(engine)
     text_config = engine.model.model_config.get_text_config()
     stop_token_ids = get_stop_token_ids(tokenizer, text_config)
@@ -85,7 +92,16 @@ def create_app(
         finally:
             await async_engine.stop()
 
-    app = FastAPI(title="smol-infer", lifespan=lifespan)
+    async def authorize(request: Request) -> None:
+        if api_key is None:
+            return
+        given = request.headers.get("authorization", "")
+        if not compare_digest(given.encode(), f"Bearer {api_key}".encode()):
+            raise HTTPException(401, "incorrect API key")
+
+    app = FastAPI(
+        title="smol-infer", lifespan=lifespan, dependencies=[Depends(authorize)]
+    )
 
     @app.exception_handler(HTTPException)
     async def on_http_error(_: Request, error: HTTPException) -> Response:
