@@ -8,7 +8,7 @@
 
 | Measurement | Covers |
 | --- | --- |
-| `duration` | Submission through retirement, including reservation, input packing, and host polling delay. |
+| `duration` | Submission through retirement, including reservation, input packing, and host polling delay. With [overlap](generation.md#overlapping-forwards), also waiting for the previous forward. |
 | `execution_duration` | Model and sampler on the device stream, including device idle time while the host is still launching. `None` when they raised. |
 | `host.schedule` | Admission and planning, charged to the first forward of a round. |
 | `host.reserve`, `host.prepare` | `CacheManager.reserve` calls; then input packing and sampling parameters. |
@@ -29,4 +29,4 @@ Kernels, [`upload`](../src/smol_infer/device.py), and [`sample_tokens`](../src/s
 
 ## Logging
 
-Modules log through `logging.getLogger(__name__)`; applications choose handlers and levels. `DEBUG` covers cache allocation and request admission, eviction, capacity bypass, rejection, completion, and cancellation. `ERROR` covers device failures that do not reach the caller: a completion event that fails after a forward error, and completion that cannot be confirmed. Do not log per token or per layer, and never pass device tensors as arguments, since formatting them synchronizes.
+Modules log through `logging.getLogger(__name__)`; applications choose handlers and levels. `DEBUG` covers cache allocation; request admission, eviction, capacity bypass, rejection, completion, and cancellation; which implementation `load_model` picks; and decode graph recording and eviction, or device graphs being unavailable. `ERROR` covers device failures that do not reach the caller: a completion event that fails after a forward error, and completion that cannot be confirmed. Do not log per token or per layer, and never pass device tensors as arguments, since formatting them synchronizes.

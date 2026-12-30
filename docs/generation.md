@@ -10,6 +10,7 @@
 | [Request types](../src/smol_infer/engine/generation/request.py) | Request state and status, and the work items and batch plans passed to the runner. |
 | [Runner](../src/smol_infer/engine/generation/runner.py) | Ordered reservations, packed inputs and absolute positions, selective logits, execution timing, and device completion. |
 | [Sampling](../src/smol_infer/engine/generation/sampling.py) | Per-row temperature, top-p, and seeded draws over a batch of logits. |
+| [Drafting](../src/smol_infer/engine/generation/drafting/) | Guesses for [speculative decoding](#speculative-decoding), and what the drafter remembers per request. |
 | [Records](../src/smol_infer/engine/generation/records.py) | Published token outputs. |
 | [Telemetry](telemetry.md) | Opt-in forward and cache measurements, kernel profiling, and logging. |
 
@@ -19,7 +20,20 @@ Submit token IDs with a unique request ID, an output cap, and optional stop-toke
 
 The engine holds only waiting and active requests, plus cancelled ones until their submitted forward retires. After that, results live only in the `RequestState` that `submit` returned, and the request ID can be reused.
 
-For explicit device progress, `submit_forward()` submits at most one forward and `retire_forward(wait=False)` polls completion. Accelerator retirement uses `torch.accelerator.current_stream` and a device-specific `torch.Event` rather than a device-wide synchronization. Accelerator samples use pinned CPU buffers and nonblocking copies; CPU execution remains synchronous. These generic lifecycle APIs do not extend the model kernels' supported backends. A submitted cancellation retains ownership until retirement. The blocking `step()` convenience uses the same lifecycle. Split execution retires decode before submitting prefill; no future rounds are queued ahead.
+For explicit device progress, `submit_forward()` submits at most one forward and `retire_forward(wait=False)` polls completion. Accelerator retirement uses `torch.accelerator.current_stream` and a device-specific `torch.Event` rather than a device-wide synchronization. Accelerator samples use pinned CPU buffers and nonblocking copies; CPU execution remains synchronous. These generic lifecycle APIs do not extend the model kernels' supported backends. A submitted cancellation retains ownership until retirement. The blocking `step()` convenience uses the same lifecycle. Split execution retires decode before submitting prefill. Only `step()` launches a round ahead; see [Overlapping forwards](#overlapping-forwards).
+
+## Overlapping forwards
+
+On an accelerator, `step()` launches the next forward before it waits for the current one, so the device does not idle while the host publishes tokens and plans. At most two forwards are in flight.
+
+This works because the host can predict everything about a plain forward except the sampled tokens. It commits the current forward's progress when it plans the next one, and marks sampled requests with `RequestState.has_unread_output`. The next forward copies those tokens from the previous one's samples on the device. Both run on one stream in launch order, so later forwards see all cache writes, and shared graph memory is only overwritten after its last use.
+
+- **Stop tokens** are noticed one forward late. The request's row in the next forward is wasted, never published, and holds its cache until that forward retires. Output caps are known in advance and waste nothing. Cancelled requests are held the same way.
+- **New requests** join one forward later than without overlap, which adds about one decode step to their time to first token.
+- **Evicting** needs every token to be known. If blocks are too scarce to plan without it, the engine waits for the current forward first.
+- Drafting, split execution, and CPUs never overlap. `GenerationEngine(..., overlap=False)` turns it off, for the shortest time to first token or when each step must run only its own forward.
+
+The gain is bounded by the host time between forwards. We measured decode steps up to 9% shorter on a 135M model and 0–7% on 0.6B and 0.8B ones.
 
 ## Progress and admission
 
@@ -31,7 +45,7 @@ Admission commits blocks for a request's known tokens, not for output it may nev
 
 ## Prefix reuse
 
-With [prefix caching](cache.md#prefix-caching), admission matches a request's known tokens and starts it after the longest reusable prefix. `RequestState.prefix_hit_tokens` counts the tokens skipped. Shared blocks are committed once, and admission charges a candidate only for blocks no other request holds.
+With [prefix caching](cache.md#prefix-caching), admission matches a request's known tokens and starts it after the longest reusable prefix. `RequestStats.prefix_hit_tokens` counts the tokens skipped. Shared blocks are committed once, and admission charges a candidate only for blocks no other request holds.
 
 Matching repeats each round while a request prefills. If one that is further ahead, or as far and older, is computing a prefix it shares, the request waits and then reuses the result. It waits only when that saves at least half of its next chunk, since waiting can cost a round. Waits are decided anew each round, so cancelling or evicting the leading request ends them. The order is total, so some request always proceeds.
 
@@ -50,7 +64,35 @@ Without a breakpoint, a later request that diverges elsewhere resumes from the n
 
 Each random number is a host-side hash of the seed and output position, so no generator state exists to save or rewind. Batch composition, retries, and eviction cannot change which number an output gets. An omitted seed is chosen at random and kept in `RequestState.sampling`.
 
-The draw inverts a cumulative sum of integer weights, because a parallel float sum is neither deterministic nor monotonic on accelerators. It runs in vocabulary order rather than probability order, so near-tied tokens swapping rank does not change the result. Batch shape can still round the model's logits differently on an accelerator, which can change a token whose draw lands on a boundary between two tokens.
+The draw inverts a cumulative sum of integer weights, because a parallel float sum is neither deterministic nor monotonic on accelerators. It runs in vocabulary order rather than probability order, so near-tied tokens swapping rank does not change the result. The [`draw_tokens` kernel](backends.md#reference-kernels-and-hot-path-limits) does this. Batch shape can still round the model's logits differently on an accelerator, which can change a token whose draw lands on a boundary between two tokens.
+
+## Speculative decoding
+
+`GenerationEngine(..., drafter=create_drafter(model, num_tokens))` lets one decode forward produce several tokens. The drafter guesses each request's next `num_tokens` tokens, and the model processes them along with the newest known token. It samples after each one, keeps the guesses that match its own choices, and replaces the first wrong one. Random numbers depend only on the seed and output position, so sampled outputs stay the same too, except for rounding.
+
+Guesses come from the model's own multi-token prediction head, which `load_model(..., mtp=True)` loads. This works for native Qwen3.5 and, through the [adapter](index.md#adding-a-model), for heads that Transformers can load and that have a single full-attention layer. GGUF heads need the native model, and many files leave them out. Gemma 4's assistant is a separate checkpoint, so it also works with a quantized target, and itself stays unquantized. Adapted Qwen3.5 blocks are as fast as native ones. Other adapted recurrent layers copy their states and rewind token by token, so draft fewer tokens with them. Drafting with an unrelated small model is not supported: on Qwen3.5-4B, the head decoded 12–29% faster than a 0.8B draft model did, mostly because its guesses cost less.
+
+`create_drafter` picks the drafter for the loaded head:
+
+| Drafter | Head | Cache |
+| --- | --- | --- |
+| [`MTPDrafter`](../src/smol_infer/engine/generation/drafting/mtp.py) | One layer, applied once per draft: Qwen3.5, Qwen 4. | Its own entries for each token, corrected by `follow`. |
+| [`AssistantDrafter`](../src/smol_infer/engine/generation/drafting/assistant.py) | Gemma 4's assistant models, applied once per draft. | None. It reads the target's committed keys and values through `peek`. |
+| [`BlockDrafter`](../src/smol_infer/engine/generation/drafting/block.py) | Inkling 2's, which drafts seven tokens in one forward. | Its own entries, computed from the target's inner states. |
+
+Heads that need more than the target's final hidden states get wider rows from its forward, which only the model interprets.
+
+A round drafts, verifies, and samples without waiting for the device. The host then compares tokens, commits those that agree, and [rewinds recurrent states](cache.md#shortening-a-forward) if any do not. Rounds differ from plain decoding in a few ways:
+
+- Decode and prefill use separate forwards, whatever the `execution_mode`. All decoders verify equally many drafts, so that one recorded graph fits. Drafts can go past a request's last token, so capacity checks at submission include them.
+- Each decoder takes `1 + num_tokens` of the token budgets.
+- Recurrent states are only published when a round ends on a block boundary, which is rarer. Follow-up turns can therefore reuse a little less.
+
+The head's layer uses the target's cache, so prefix sharing and eviction cover it. It pairs each token with the target's hidden state before it. While drafting, it has to use its own hidden states instead, so `follow` stores its entries again with the true ones after each target forward.
+
+A wrong draft never changes the output, so mistakes in the drafter only show up as low acceptance. Check `RequestStats.accepted_tokens` against `drafted_tokens` after changing one.
+
+[`benchmarks/speculative_decoding.py`](../benchmarks/speculative_decoding.py) (`uv run bench-speculation MODEL`) measures speed and acceptance on real prompts. Drafting pays off when launching is recorded: on a 4B model, short forwards take over twice as long when launched normally.
 
 ## Eviction and recomputation
 
@@ -62,7 +104,7 @@ Output growth can exhaust the cache. Each planned item may then evict requests t
 
 An evicted request releases its whole cache, though with prefix caching it can reuse blocks that survive until readmission. Its prompt and published output become the new `prefill_length`, and it is readmitted once there is room for all of them. The last recomputed position samples the next new token, so nothing is published twice. Recomputation uses different forward shapes than the original run, so accelerator rounding can change a near-tied greedy choice or a draw on a token boundary.
 
-Planning evicts, so it runs only between rounds, when no forward is in flight. Both forwards of a split round are checked together. `RequestState.evictions` and `recomputed_tokens` record the cost, excluding tokens found again in the prefix cache; `admitted_at` keeps the first admission. An eviction appears to callers as a longer inter-token gap.
+Evicting is only possible between rounds, when no forward is in flight; planning [ahead](#overlapping-forwards) gives up instead. Both forwards of a split round are checked together. `RequestStats.evictions` and `recomputed_tokens` record the cost, excluding tokens found again in the prefix cache; `admitted_at` keeps the first admission. An eviction appears to callers as a longer inter-token gap.
 
 Population caps distinguish active requests, unfinished prompts, and requests per forward. Token caps distinguish a whole round, each forward, all prefill in a round (`max_prefill_tokens`), and each request's prompt chunk (`prefill_chunk_size`). The round's prefill cap protects decode latency, so it applies only while a decoder is ready, including rounds where that decoder waits its turn. Otherwise prefill can use the whole round.
 
@@ -78,9 +120,13 @@ Every forward is one decoder pass over packed tokens, so embeddings, projections
 
 ## Recorded forwards
 
-A small model's decode step is limited by the host launching thousands of operations, not by the device. [`DecodeGraphs`](../src/smol_infer/engine/generation/decode_graphs.py) therefore records decode-only forwards as CUDA graphs and replays them with one launch. The device-neutral `torch.accelerator.Graph` has no CUDA implementation up to PyTorch 2.16 ([pending PR](https://github.com/pytorch/pytorch/pull/171313)); once it does, only this file needs to change. Sampling always launches normally, because its parameters vary.
+A small model's decode step is limited by the host launching thousands of operations, not by the device. [`DecodeGraphs`](../src/smol_infer/engine/generation/decode_graphs.py) therefore records decode-only forwards as CUDA graphs and replays them with one launch. The drafter uses it for its own forwards too. The device-neutral `torch.accelerator.Graph` has no CUDA implementation up to PyTorch 2.16 ([pending PR](https://github.com/pytorch/pytorch/pull/171313)); once it does, only this file needs to change. Sampling always launches normally, because its parameters vary.
 
-A graph fixes shapes and addresses, so there is one per batch size and rounded-up block count (at least 16, then doubling). Before a replay, [`CacheContext.reload`](cache.md#operations-during-a-forward) overwrites the slots, block tables, and lengths in place. A shape is recorded the second time it occurs, right after that step ran normally: recording does not execute, so it costs one extra launch and shows up as one longer inter-token gap. At most 32 graphs are kept, least recently used first out. They share one memory pool, which relies on having a single forward in flight.
+A graph fixes shapes and addresses, so there is one per batch size and tokens per request. With attention kernels that pad histories, such as `sdpa`, there is also one per rounded-up block count (at least 16, then doubling); FlashInfer's graphs fit any length. Before a replay, [`CacheContext.reload`](cache.md#operations-during-a-forward) overwrites the slots, block tables, and lengths in place. A shape is recorded the second time it occurs, right after that step ran normally: recording does not execute, so it costs one extra launch and shows up as one longer inter-token gap. At most 32 graphs are kept, least recently used first out. They share one memory pool, which relies on forwards running one after another on a single stream.
+
+Forwards of several tokens get a second graph that rewinds recurrent states.
+
+The forward passed to `DecodeGraphs` must not refer to its owner. That would leave dead graphs and their memory to the garbage collector. Callers can still put an engine in a reference cycle, and freeing a graph during a recording aborts it, so the collector is paused while recording.
 
 Replays run no Python. A model whose forward reads tensors back, branches on their values, or keeps state outside its cache must set `supports_device_graphs = False`; the Hugging Face adapter does so for `dynamic` RoPE. `GenerationEngine(..., device_graphs=False)` disables all recording, which kernel profiling and instrumented models need.
 

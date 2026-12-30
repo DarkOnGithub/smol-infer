@@ -1,6 +1,6 @@
 # Cache lifecycle
 
-The cache layer owns device-resident storage and CPU-side request/block bookkeeping; it does not schedule generation. `CacheContext` runs cache and attention kernels on behalf of layers. Callers create a [`CacheManager`](../src/smol_infer/engine/cache/cache_manager.py), reserve capacity for each request, pass a cache view through [`ForwardContext`](../src/smol_infer/model/forward_context.py), and call `RequestCache.advance` only for tokens successfully processed. The caller also owns request lifetime and must wait for device work to finish before release. Physical cache reads and writes are backend operations; see [components and kernels](backends.md).
+The cache layer owns device-resident storage and CPU-side request/block bookkeeping; it does not schedule generation. `CacheContext` runs cache and attention kernels on behalf of layers. Callers create a [`CacheManager`](../src/smol_infer/engine/cache/cache_manager.py), reserve capacity for each request, pass a cache view through [`ForwardContext`](../src/smol_infer/model/forward_context.py), and call `RequestCache.advance` only for tokens successfully processed. The caller also owns request lifetime and must wait for device work to finish before release. The generation engine may also call `advance` for a forward that is still running, because [later ones follow it on the same stream](generation.md#overlapping-forwards). Physical cache reads and writes are backend operations; see [components and kernels](backends.md).
 
 The layer lives in `src/smol_infer/engine/cache/`:
 
@@ -22,7 +22,7 @@ The layer lives in `src/smol_infer/engine/cache/`:
 
 `group_capacities` reports physical block capacity in stable group order; `group_usage` reports blocks referenced by requests in that order, counting shared ones once and excluding reclaimable ones. `capacity_bound(max_seq_len)` is a pure, nonallocating completion bound: full groups need `ceil(max_seq_len / block_size)` blocks and recurrent groups need two slots for a positive length (zero for zero length). `additional_blocks(request, num_new_tokens)` reports exactly what `reserve` would allocate beyond the blocks a request holds, including any left by a failed forward. The generation scheduler treats these tuples as opaque resource vectors, and uses them to [admit and evict requests](generation.md#eviction-and-recomputation).
 
-Each `AttentionMixin.get_cache_specs()` returns tensor names, entry shapes and dtypes, a retention strategy, and optional metadata. `CacheManager` calls this once per distinct layer object. The group key is `(retention, frozenset(metadata.items()))`: layers with the same key share one block allocator and compatible block indices, but retain their own tensors, whose shapes and dtypes may differ. Tensor specs themselves are not part of the key. Each group has an independent allocator with that group's capacity, so physical capacity is per group, not shared globally. Current supported strategies are `FULL` and `RECURRENT`; `SLIDING` is defined by `CacheRetention` but manager construction rejects it.
+Each `AttentionMixin.get_cache_specs()` returns tensor names, entry shapes and dtypes, a retention strategy, and optional metadata. `CacheManager` calls this once per distinct layer object. The group key is `(retention, frozenset(metadata.items()))`: layers with the same key share one block allocator and compatible block indices, but retain their own tensors, whose shapes and dtypes may differ. Tensor specs themselves are not part of the key. Each group has an independent allocator with that group's capacity, so physical capacity is per group, not shared globally. Layers with a `SLIDING` retention name their window in the metadata, so each window size gets its own group.
 
 Default tensor shapes are `(num_blocks, block_size, *entry_shape)` for `FULL`, and `(num_slots / 2, 2, *entry_shape)` for `RECURRENT`, indexed by linear slot. A `layout_hook(spec, default_shape)` may select a backend layout if it preserves the total number of entries. The manager does not interpret tensor contents or perform storage operations; those belong to the backend cache operations documented in [components and kernels](backends.md).
 
@@ -46,9 +46,21 @@ Manager methods are not internally synchronized; serialize reservation, advancem
 Model tensors are packed: the first dimension holds every request's new tokens in reservation order, for any mix of prefill and decode. Each reservation must add at least one token. Layers never handle requests, blocks, or slots.
 
 - `attend(layer, q, k, v)` scatters all new keys and values, then runs one planned [`PagedAttention`](backends.md#reference-kernels-and-hot-path-limits) kernel for the whole pack. `write_kv` and `run_attention` are its halves, for models that separate them.
-- `run_recurrent(layer, step, *inputs)` groups requests by new-token count and calls `step` once per distinct count with `[rows, time, ...]` inputs. Decoding requests share a call, as do equally long prompt chunks. It loads committed states, zeroed for new requests, and stores the results in the pending slots. A layer can also pass `decode`, which handles requests continuing with one token without copying their states: it gets the state storage with read and write slots, and must write only the latter.
+- `run_biased_attention(layer, q, bias, sink)` is `run_attention` with a logit bias per distance and an extra logit per query whose value is zero.
+- `attend_sparse(layer, groups, pool, ...)` stores an index key per token and attends only to the groups of tokens whose pooled keys score highest.
+- `run_recurrent(layer, step, *inputs)` groups requests by new-token count and calls `step` once per distinct count with `[rows, time, ...]` inputs. Decoding requests share a call, as do equally long prompt chunks. It loads committed states, zeroed for new requests, and stores the results in the pending slots. A layer can also pass `decode`, which handles requests continuing with up to 16 tokens without copying their states: it gets the state storage with read and write slots, must write only the latter, and stores each state after a given number of tokens.
 
 The first layer of a group uploads slots, block tables, and state rows; the others reuse them, so uploads do not grow with layer count. For [recorded decode forwards](generation.md#recorded-forwards), `create_cache_context(metadata, decode_shape)` keeps these inputs in tensors that `reload(metadata)` overwrites; any new host-built input must support that too. Other recorded forwards pass a `recorder` instead, which repeats each operation with the context of the current forward; a new operation must go through it as well. `CacheManager` keeps its attention executors between forwards; `paged_attention="sdpa"` names their kernel variant instead of using the [default](backends.md#kernel-registry-and-extension-boundary).
+
+### Shortening a forward
+
+[Speculative decoding](generation.md#speculative-decoding) learns only after a forward which of its tokens to keep. KV past them is ignored and later overwritten, but a recurrent state already includes them.
+
+- `shorten(request, metadata, n)` cuts the last reservation to its first `n` tokens, which then have to be committed exactly. The returned metadata tells `rewind` where to store recurrent states.
+- `CacheContext.rewind(calls)` stores the states of a finished forward again at shorter lengths, which `load_state_lengths(metadata)` sets. It repeats only the recurrent layers, from the committed states and the inputs that a `rewindable` context keeps. That costs one pass over the states, instead of memory for a state per token. Layers without a `decode` hook, such as most of Hugging Face's, need one pass per token, because their `step` only returns its last state.
+- `reserve(request, n, uncommitted=m)` continues `m` tokens past the committed length, for forwards that build on guesses. Recurrent states then advance within the pending slot.
+
+Rows past a request's length still go through every layer, so operations must return finite values for them. Attention gives them no weight, but zero times NaN is NaN.
 
 ## Full KV versus recurrent state
 
@@ -58,6 +70,14 @@ The first layer of a group uploads slots, block tables, and state rows; the othe
 | `RECURRENT` (fixed-size state) | Allocates two state slots per nonempty request, independent of sequence length and `block_size`; they need not be adjacent. Metadata gives `(read_slot, pending_write_slot)`, or `None` before the first nonempty reservation. | Full reserved extent must be advanced when recurrent groups are present. That swaps the read and pending slots. Partial advancement is rejected; retrying without advance reuses the same pending bank. A zero-token reservation does not allocate or flip banks. |
 
 
+
+### Sliding windows
+
+A query in a `SLIDING` group with window `W` sees its own token and the `W - 1` before it. The group works like a full one, except that `reserve` first releases the blocks that no token from the committed length on can see. A forward still running may read them, which is safe because their next writer follows it on the same stream. `FullCacheGroupMetadata.first_block` is the logical block where the remaining table starts, and `CacheContext` shortens the history by as much, so kernels only see relative positions. They hide older tokens of the first block themselves, through `PagedAttentionSpec.window`.
+
+A request therefore needs blocks for `W - 1 + max_chunk_tokens` tokens at most. `CacheConfig.max_chunk_tokens` must cover the scheduler's prefill chunks, which the generation engine checks, and sizes the group: `max_requests` times that many blocks, but never more than `num_blocks`. A prefix hit needs only the blocks in its last window, so published blocks behind the window may be reclaimed without shortening later matches.
+
+`peek(request)` describes a query that only reads the committed history, for drafting models that attend to the target's cache.
 
 ## Prefix caching
 
@@ -80,7 +100,7 @@ States committed without `keep_state` are temporary: each replaces the request's
 - The API is caller-driven: `ForwardContext.cache` carries a cache view, while reservation metadata and calls to `advance`/`release` remain with the caller. The [generation engine](generation.md) implements this lifecycle; direct model callers can manage it themselves.
 - Cache groups rely on layers with equal retention and metadata being able to use the same allocator indices. A cache spec's metadata values therefore need to be hashable for the grouping key.
 - `reserve` validates token counts and request ownership; the model-facing caller must match reservation token counts to inputs and use absolute positions. `create_cache_context` checks group count and metadata variants; it does not associate metadata with a particular request object.
-- Capacity is fixed at manager construction. Full cache demand grows with sequence length; recurrent demand is fixed per active request. There is no sliding-window policy. The manager never evicts a request; it only reclaims published blocks that no request references.
+- Capacity is fixed at manager construction. Full cache demand grows with sequence length; recurrent demand is fixed per active request. Sliding demand stops growing at one window plus a chunk. The manager never evicts a request; it only reclaims published blocks that no request references.
 - `torch.empty` makes storage reuse cheap but leaves old bytes present. Correctness depends on writing slots before reading them and on not treating uncommitted data as valid. Kernel/layout details belong in [components and kernels](backends.md).
 
 ## Focused tests
