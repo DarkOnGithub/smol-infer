@@ -25,15 +25,15 @@ from smol_infer.model.base_model import BaseModel
 from smol_infer.model.forward_context import ForwardContext
 from smol_infer.model.hf.adapter import (
     ATTENTION_NAME,
-    GatedDeltaLayer,
     PagedLayer,
     RecurrentLayer,
     use_engine_kernels,
 )
 from smol_infer.model.hf.adapter.families import find_family, find_mtp_family
-from smol_infer.model.hf.adapter.gemma4_assistant import Gemma4AssistantHead
-from smol_infer.model.hf.adapter.inkling2_dspark import Inkling2DraftHead
 from smol_infer.model.hf.adapter.layer import EngineLayer, bind_context
+from smol_infer.model.hf.gemma4.assistant import Gemma4AssistantHead
+from smol_infer.model.hf.inkling2.dspark import Inkling2DraftHead
+from smol_infer.model.hf.qwen35.gated_delta import GatedDeltaLayer
 
 
 class TransformersModel(BaseModel):

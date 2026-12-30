@@ -26,8 +26,8 @@ from smol_infer.kernels import use_kernel
 from smol_infer.kernels.attention import IndexGroups
 from smol_infer.model.hf.adapter.attention import PagedLayer
 from smol_infer.model.hf.adapter.families import AdaptedDecoder
-from smol_infer.model.hf.adapter.gated_delta import GatedDeltaLayer
 from smol_infer.model.hf.adapter.layer import EngineLayer
+from smol_infer.model.hf.qwen35.gated_delta import GatedDeltaLayer
 
 
 # Hugging Face's modules have untyped attributes, hence ``Any`` for them below.

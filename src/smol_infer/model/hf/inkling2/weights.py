@@ -18,8 +18,8 @@ from transformers.conversion_mapping import get_model_conversion_mapping
 from transformers.core_model_loading import convert_and_load_state_dict_in_model
 from transformers.modeling_utils import LoadStateDictConfig
 
-from smol_infer.model.hf.adapter.inkling2_dspark import Inkling2DraftHead
-from smol_infer.model.hf.adapter.inkling2_loop import install_experts
+from smol_infer.model.hf.inkling2.adapter import install_experts
+from smol_infer.model.hf.inkling2.dspark import Inkling2DraftHead
 
 _VISION_PREFIX = "model.visual."
 _INDEX = "model.safetensors.index.json"

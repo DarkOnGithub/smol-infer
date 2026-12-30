@@ -31,10 +31,11 @@ class AdaptedDecoder:
     split_hidden: Callable[[Tensor], Tensor] | None = None
 
 
-# Modules with an ``adapt`` function, by the ``model_type`` of the decoder's config.
+# Model folders with an ``adapter.adapt`` function, by the ``model_type`` of the
+# decoder's config.
 _FAMILIES = {
     "gemma4_text": "gemma4",
-    "inkling2_loop_text": "inkling2_loop",
+    "inkling2_loop_text": "inkling2",
     "qwen4_moe_text": "qwen4",
     "qwen4_text": "qwen4",
 }
@@ -47,7 +48,7 @@ def find_family(
     name = _FAMILIES.get(decoder.config.model_type)
     if name is None:
         return None
-    return import_module(f"smol_infer.model.hf.adapter.{name}").adapt
+    return import_module(f"smol_infer.model.hf.{name}.adapter").adapt
 
 
 def find_mtp_family(
@@ -57,5 +58,5 @@ def find_mtp_family(
     name = _FAMILIES.get(decoder.config.model_type)
     if name is None:
         return None
-    module = import_module(f"smol_infer.model.hf.adapter.{name}")
+    module = import_module(f"smol_infer.model.hf.{name}.adapter")
     return getattr(module, "adapt_mtp", None)

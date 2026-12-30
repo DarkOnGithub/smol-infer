@@ -8,7 +8,7 @@ from transformers import Gemma4AssistantForCausalLM, PreTrainedModel
 from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 
 from smol_infer.model.hf.adapter.attention import ATTENTION_NAME, PagedLayer
-from smol_infer.model.hf.adapter.gemma4 import replace_norm
+from smol_infer.model.hf.gemma4.adapter import replace_norm
 
 
 def load_assistant(

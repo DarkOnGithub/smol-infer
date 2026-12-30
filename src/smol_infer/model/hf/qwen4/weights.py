@@ -23,7 +23,7 @@ from transformers.modeling_layers import MtpModel
 from transformers.utils import ContextManagers
 
 from smol_infer.kernels.quantized import pack_block_float
-from smol_infer.model.hf.adapter.qwen4 import use_expert_kernel
+from smol_infer.model.hf.qwen4.adapter import use_expert_kernel
 
 _EXPERT = re.compile(
     r"(?P<path>.+\.mlp\.experts)\.(?P<expert>\d+)"

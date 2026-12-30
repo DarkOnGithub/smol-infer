@@ -11,7 +11,7 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
 
 from smol_infer.components.quantized import tied_head
 from smol_infer.model.gguf import GGUFFile, load_gguf_weights
-from smol_infer.model.hf.adapter.gemma4 import use_expert_kernel
+from smol_infer.model.hf.gemma4.adapter import use_expert_kernel
 from smol_infer.model.hf.gguf_sources import gguf_architecture, hf_gguf_sources
 
 
