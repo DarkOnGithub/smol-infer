@@ -9,6 +9,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "fastapi>=0.170.8",
     "fla-core>=0.6.2",
     "flashinfer-python>=0.7.8",
     "gguf>=0.10.0",
@@ -21,6 +22,7 @@ dependencies = [
     # The adapter relies on cache and attention internals that change often.
     "transformers>=5.26,<5.27",
     "triton>=3.8.0",
+    "uvicorn>=0.58.0",
 ]
 
 [project.optional-dependencies]
@@ -33,6 +35,7 @@ dev = [
 ]
 
 [project.scripts]
+smol-serve = "smol_infer.server.cli:main"
 bench-batching = "benchmarks.continuous_batching:main"
 bench-hf = "benchmarks.compare_hf:main"
 bench-engines = "benchmarks.compare_engines:main"
