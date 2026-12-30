@@ -15,11 +15,11 @@ from smol_infer.config.engine_config import EngineConfig
 from smol_infer.model.base_model import BaseModel
 from smol_infer.model.gguf import GGUFFile, find_gguf, load_gguf_weights
 from smol_infer.model.hf import TransformersModel
-from smol_infer.model.hf.adapter.gemma4_assistant import load_assistant
+from smol_infer.model.hf.gemma4.assistant import load_assistant
 from smol_infer.model.hf.gguf import load_hf_gguf
-from smol_infer.model.hf.inkling2_weights import load_inkling2, load_inkling2_head
+from smol_infer.model.hf.inkling2.weights import load_inkling2, load_inkling2_head
 from smol_infer.model.hf.mtp import load_mtp
-from smol_infer.model.hf.qwen4_weights import load_qwen4, load_qwen4_mtp
+from smol_infer.model.hf.qwen4.weights import load_qwen4, load_qwen4_mtp
 from smol_infer.model.registry import is_registered, resolve_model
 
 logger = logging.getLogger(__name__)
