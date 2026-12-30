@@ -38,6 +38,13 @@ def main() -> None:
         "--cache-tokens", type=int, default=16384, help="shared by all requests"
     )
     parser.add_argument(
+        "--chunk-tokens",
+        type=int,
+        default=512,
+        help="prompt tokens per step; more read prompts faster, but interrupt other "
+        "requests for longer",
+    )
+    parser.add_argument(
         "--prefix-caching", action=argparse.BooleanOptionalAction, default=True
     )
     parser.add_argument(
@@ -63,11 +70,17 @@ def main() -> None:
                 max_requests=args.max_requests,
                 enable_prefix_caching=args.prefix_caching,
                 num_state_snapshots=args.state_snapshots,
+                max_chunk_tokens=args.chunk_tokens,
             ),
             device=device,
         ),
         SchedulerConfig(
-            max_active_requests=args.max_requests, max_seq_len=args.max_seq_len
+            max_active_requests=args.max_requests,
+            max_round_tokens=max(1024, args.chunk_tokens),
+            max_forward_tokens=max(1024, args.chunk_tokens),
+            max_prefill_tokens=args.chunk_tokens,
+            prefill_chunk_size=args.chunk_tokens,
+            max_seq_len=args.max_seq_len,
         ),
     )
     app = create_app(engine, tokenizer, args.model, os.environ.get("SMOL_API_KEY"))
