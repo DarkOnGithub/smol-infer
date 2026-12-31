@@ -1,6 +1,8 @@
 # smol-infer
 
-`smol-infer` is a small PyTorch engine for running language models and learning how inference works. Generate text from the command line or serve multiple clients through an OpenAI-compatible API.
+Lightweight LLM inference engine built with PyTorch and Triton.
+
+Generate text from the command line or serve multiple clients through an OpenAI-compatible API.
 
 [Quick start](#quick-start) · [Demos](#demos) · [HTTP API](#serve-a-model) · [Python](#generate-from-python) · [Engine features](#engine-features) · [A100 benchmarks](#a100-benchmarks)
 
