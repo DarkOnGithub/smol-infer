@@ -12,6 +12,7 @@ The layer lives in `src/smol_infer/engine/cache/`:
 | [`context.py`](../src/smol_infer/engine/cache/context.py) | The cache operations a model forward uses, and the attention executors that outlive it. |
 | [`storage.py`](../src/smol_infer/engine/cache/storage.py) | Per-layer tensor allocation and `LayoutHook` validation. |
 | [`block_allocator.py`](../src/smol_infer/engine/cache/block_allocator.py) | Reference counts, free blocks, and the content index for one group. |
+| [`prefix_matcher.py`](../src/smol_infer/engine/cache/prefix_matcher.py) | Read-only lookup across groups for admission and reuse. Only the manager takes references to matched blocks. |
 | [`block_hash.py`](../src/smol_infer/engine/cache/block_hash.py) | Chained content keys for prefix caching. |
 
 ## Capacity and grouping

@@ -25,6 +25,7 @@ from smol_infer.engine.cache.metadata import (
     FullCacheGroupMetadata,
     RecurrentCacheGroupMetadata,
 )
+from smol_infer.engine.cache.prefix_matcher import PrefixMatcher, first_visible_block
 from smol_infer.engine.cache.request_cache import RequestCache
 from smol_infer.engine.cache.segments import SegmentedGraph
 from smol_infer.engine.cache.storage import LayoutHook, allocate_layer_tensors
@@ -78,15 +79,14 @@ class CacheManager:
         # Attention windows of SLIDING groups, None for others.
         self._group_windows: list[int | None] = []
         self._group_layers: list[list[AttentionMixin]] = []
-        self._layer_groups: dict[int, int] = {}
-        self._cache_tensors: dict[int, Mapping[str, torch.Tensor]] = {}
+        layer_caches: dict[int, LayerCacheContext] = {}
         self._owner_token = object()
         key_to_group: dict[tuple, int] = {}
         capacities: list[int] = []
 
         for layer in attention_layers:
             layer_id = id(layer)
-            if layer_id in self._layer_groups:
+            if layer_id in layer_caches:
                 continue
             spec = layer.get_cache_specs()
             key = spec.grouping_key
@@ -109,30 +109,24 @@ class CacheManager:
                 self._allocators.append(BlockAllocator(capacity))
             group_index = key_to_group[key]
 
-            self._cache_tensors[layer_id] = allocate_layer_tensors(
-                spec,
-                (
-                    self._num_state_pairs(config)
-                    if spec.retention == CacheRetention.RECURRENT
-                    else capacities[group_index]
+            layer_caches[layer_id] = LayerCacheContext(
+                group_index,
+                allocate_layer_tensors(
+                    spec,
+                    (
+                        self._num_state_pairs(config)
+                        if spec.retention == CacheRetention.RECURRENT
+                        else capacities[group_index]
+                    ),
+                    config.block_size,
+                    device,
+                    layout_hook,
                 ),
-                config.block_size,
-                device,
-                layout_hook,
+                self._group_windows[group_index],
             )
-            self._layer_groups[layer_id] = group_index
             self._group_layers[group_index].append(layer)
 
-        self._layer_caches = MappingProxyType(
-            {
-                layer_id: LayerCacheContext(
-                    self._layer_groups[layer_id],
-                    tensors,
-                    self._group_windows[self._layer_groups[layer_id]],
-                )
-                for layer_id, tensors in self._cache_tensors.items()
-            }
-        )
+        self._layer_caches = MappingProxyType(layer_caches)
         self._group_capacities = tuple(capacities)
         self._recurrent_groups = tuple(
             index
@@ -140,17 +134,24 @@ class CacheManager:
             if retention == CacheRetention.RECURRENT
         )
         self.prefix_caching = config.enable_prefix_caching and bool(self._allocators)
-        logger.debug(
-            "allocated %.1f MiB of cache on %s: groups of %s blocks",
-            sum(
-                tensor.nbytes
-                for tensors in self._cache_tensors.values()
-                for tensor in tensors.values()
-            )
-            / 2**20,
-            device,
-            self._group_capacities,
+        self._prefix = PrefixMatcher(
+            self._allocators,
+            self._group_retentions,
+            self._group_windows,
+            config.block_size,
         )
+        if logger.isEnabledFor(logging.DEBUG):
+            size = sum(
+                tensor.nbytes
+                for layer_cache in layer_caches.values()
+                for tensor in layer_cache.tensors.values()
+            )
+            logger.debug(
+                "allocated %.1f MiB of cache on %s: groups of %s blocks",
+                size / 2**20,
+                device,
+                self._group_capacities,
+            )
 
     @staticmethod
     def _num_state_pairs(config: CacheConfig) -> int:
@@ -170,7 +171,7 @@ class CacheManager:
         window = self._group_windows[group]
         if window is None:
             return 0
-        return max(0, cached_seq_len - window + 1) // self.config.block_size
+        return first_visible_block(window, cached_seq_len, self.config.block_size)
 
     @property
     def needs_state_snapshots(self) -> bool:
@@ -277,10 +278,10 @@ class CacheManager:
 
     def get_cache_tensors(self, layer: AttentionMixin) -> Mapping[str, torch.Tensor]:
         """Return the layer's preallocated tensors by their declared names."""
-        return self._cache_tensors[id(layer)]
+        return self._layer_caches[id(layer)].tensors
 
     def get_group_index(self, layer: AttentionMixin) -> int:
-        return self._layer_groups[id(layer)]
+        return self._layer_caches[id(layer)].group_index
 
     def create_cache_context(
         self,
@@ -357,7 +358,7 @@ class CacheManager:
         self._validate_request_cache(request_cache)
         block_size = self.config.block_size
         start = request_cache.cached_seq_len // block_size
-        depth, full_depth = self._match_depth(block_hashes, start)
+        depth, full_depth = self._prefix.match(block_hashes, start)
         if depth > start:
             tables: list[tuple[int, ...]] = []
             first_blocks: list[int] = []
@@ -393,53 +394,6 @@ class CacheManager:
             request_cache._reserved_seq_len = request_cache._cached_seq_len
         return full_depth * block_size
 
-    def _match_depth(
-        self, block_hashes: Sequence[bytes], start: int
-    ) -> tuple[int, int]:
-        """Return how many leading blocks are reusable, and how many have KV.
-
-        The first ``start`` blocks are taken as held already.
-        """
-        full = [
-            allocator
-            for allocator, retention in zip(self._allocators, self._group_retentions)
-            if retention == CacheRetention.FULL
-        ]
-        recurrent = [self._allocators[index] for index in self._recurrent_groups]
-        full_depth = start
-        while full_depth < len(block_hashes) and all(
-            allocator.lookup(block_hashes[full_depth]) is not None for allocator in full
-        ):
-            full_depth += 1
-        depth = full_depth
-        while depth > start:
-            if any(
-                allocator.lookup(block_hashes[depth - 1]) is None
-                for allocator in recurrent
-            ):
-                depth -= 1
-                continue
-            missing = self._last_missing_block(block_hashes, start, depth)
-            if missing is None:
-                break
-            # Every longer prefix up to ``depth`` would need that block too.
-            depth = missing
-        return depth, full_depth
-
-    def _last_missing_block(
-        self, block_hashes: Sequence[bytes], start: int, depth: int
-    ) -> int | None:
-        """Find a block that SLIDING groups need to continue after ``depth`` blocks."""
-        for group, window in enumerate(self._group_windows):
-            if window is None:
-                continue
-            lookup = self._allocators[group].lookup
-            first = self._first_visible_block(group, depth * self.config.block_size)
-            for index in range(depth - 1, max(start, first) - 1, -1):
-                if lookup(block_hashes[index]) is None:
-                    return index
-        return None
-
     def admission_blocks(
         self, seq_len: int, block_hashes: Sequence[bytes]
     ) -> tuple[int, ...]:
@@ -451,15 +405,12 @@ class CacheManager:
         So do SLIDING groups, whose window soon moves past the shared blocks.
         """
         bound = list(self.capacity_bound(seq_len))
-        depth, _ = self._match_depth(block_hashes, 0)
-        for group, (allocator, retention) in enumerate(
-            zip(self._allocators, self._group_retentions)
-        ):
-            if retention == CacheRetention.FULL:
-                bound[group] -= sum(
-                    allocator.is_referenced(allocator.lookup(block_hash))
-                    for block_hash in block_hashes[:depth]
-                )
+        depth, _ = self._prefix.match(block_hashes, 0)
+        for group, allocator in self._prefix.full.items():
+            bound[group] -= sum(
+                allocator.is_referenced(allocator.lookup(block_hashes[index]))
+                for index in range(depth)
+            )
         return tuple(bound)
 
     def commit(
