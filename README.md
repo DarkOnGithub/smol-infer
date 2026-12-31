@@ -19,11 +19,11 @@ The first run downloads `Qwen/Qwen3.5-0.8B` from Hugging Face. `generate` prints
 
 ## Demos
 
-**16 sessions · 21.6 tok/s each (benchmark)**
+**Gemma 4 · 8 concurrent coding sessions**
 
-Inkling 2 Mini decoded 346 tok/s total in a separate A100 run with 2,048-token prompts.
+Eight coding agents share one `smol-infer` server. In a separate [A100 benchmark](#a100-benchmarks) with 2,048-token prompts, Gemma 4 decoded 437.1 tok/s total at batch size 8.
 
-https://github.com/user-attachments/assets/82ea3cdf-1a73-4a12-9129-c6b638327579
+https://github.com/user-attachments/assets/eac2f03e-02a3-4544-8d59-aa0956893e15
 
 **1 session · 46.6 tok/s (recorded)**
 
