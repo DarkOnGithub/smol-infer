@@ -35,6 +35,7 @@ dev = [
 ]
 
 [project.scripts]
+smol-infer = "smol_infer.cli:main"
 smol-serve = "smol_infer.server.cli:main"
 bench-batching = "benchmarks.continuous_batching:main"
 bench-hf = "benchmarks.compare_hf:main"

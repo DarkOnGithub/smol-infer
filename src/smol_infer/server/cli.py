@@ -15,6 +15,7 @@ from smol_infer.model import load_model, load_tokenizer
 from smol_infer.server.app import create_app
 
 CACHE_BLOCK_SIZE = 16
+DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
 
 
 def load_stop_token_ids(model_id: str) -> list[int]:
@@ -29,16 +30,17 @@ def load_stop_token_ids(model_id: str) -> list[int]:
     return [stop_ids] if isinstance(stop_ids, int) else stop_ids or []
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        epilog="Set SMOL_API_KEY to require that key from clients.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-    )
+def add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "model", nargs="?", default="Qwen/Qwen3.5-0.8B", help="hub ID or local path"
+        "model", nargs="?", default=DEFAULT_MODEL_ID, help="hub ID or local path"
     )
     parser.add_argument("--gguf", help="take the weights from this GGUF file")
+
+
+def add_server_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.epilog = "Set SMOL_API_KEY to require that key from clients."
+    parser.formatter_class = argparse.ArgumentDefaultsHelpFormatter
+    add_model_arguments(parser)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
@@ -66,7 +68,9 @@ def main() -> None:
         default=32,
         help="recurrent states saved for prefix caching; each can take over 50 MB",
     )
-    args = parser.parse_args()
+
+
+def serve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.cache_tokens < args.max_seq_len:
         parser.error("--cache-tokens must be at least --max-seq-len")
 
@@ -105,6 +109,12 @@ def main() -> None:
     )
     # Do not let an open stream hold up Ctrl+C.
     uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=3)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_server_arguments(parser)
+    serve(parser, parser.parse_args())
 
 
 if __name__ == "__main__":
