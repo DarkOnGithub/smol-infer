@@ -1,6 +1,6 @@
 # HTTP server
 
-`uv run smol-serve [MODEL]` serves one model through a subset of the OpenAI API: `/v1/chat/completions`, `/v1/completions`, and `/v1/models`. `--help` lists the limits. Point any OpenAI client at `http://127.0.0.1:8000/v1` with any API key. Set `SMOL_API_KEY` to require that one, which you need before exposing the server to a network.
+`uv run smol-infer serve [MODEL]` (also `uv run python main.py serve` or `uv run smol-serve`) serves one model through a subset of the OpenAI API: `/v1/chat/completions`, `/v1/completions`, and `/v1/models`. `--help` lists the limits. Point any OpenAI client at `http://127.0.0.1:8000/v1` with any API key. Set `SMOL_API_KEY` to require that one, which you need before exposing the server to a network.
 
 | Part | Responsibility |
 | --- | --- |
