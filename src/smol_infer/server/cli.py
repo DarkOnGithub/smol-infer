@@ -3,38 +3,12 @@
 import argparse
 import os
 
-import uvicorn
-from transformers import GenerationConfig
-
+from smol_infer.cli_common import add_model_arguments, load_engine, load_stop_token_ids
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.config.scheduler_config import SchedulerConfig
-from smol_infer.device import default_device
-from smol_infer.engine.cache.cache_manager import CacheManager
-from smol_infer.engine.generation import GenerationEngine
-from smol_infer.model import load_model, load_tokenizer
-from smol_infer.server.app import create_app
+from smol_infer.model import load_tokenizer
 
-CACHE_BLOCK_SIZE = 16
-DEFAULT_MODEL_ID = "Qwen/Qwen3.5-0.8B"
-
-
-def load_stop_token_ids(model_id: str) -> list[int]:
-    """Return the end tokens that only a checkpoint's generation config lists.
-
-    Gemma 4 ends its turns with one of them.
-    """
-    try:
-        stop_ids = GenerationConfig.from_pretrained(model_id).eos_token_id
-    except OSError:  # The checkpoint has no such file.
-        return []
-    return [stop_ids] if isinstance(stop_ids, int) else stop_ids or []
-
-
-def add_model_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "model", nargs="?", default=DEFAULT_MODEL_ID, help="hub ID or local path"
-    )
-    parser.add_argument("--gguf", help="take the weights from this GGUF file")
+_DEFAULT_SCHEDULER = SchedulerConfig()
 
 
 def add_server_arguments(parser: argparse.ArgumentParser) -> None:
@@ -44,7 +18,10 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
-        "--max-seq-len", type=int, default=4096, help="prompt and output tokens"
+        "--max-seq-len",
+        type=int,
+        default=_DEFAULT_SCHEDULER.max_seq_len,
+        help="prompt and output tokens",
     )
     parser.add_argument(
         "--max-requests", type=int, default=8, help="requests generating at once"
@@ -55,7 +32,7 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--chunk-tokens",
         type=int,
-        default=512,
+        default=_DEFAULT_SCHEDULER.prefill_chunk_size,
         help="prompt tokens per step; more read prompts faster, but interrupt other "
         "requests for longer",
     )
@@ -65,7 +42,7 @@ def add_server_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--state-snapshots",
         type=int,
-        default=32,
+        default=CacheConfig.num_state_snapshots,
         help="recurrent states saved for prefix caching; each can take over 50 MB",
     )
 
@@ -74,31 +51,25 @@ def serve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.cache_tokens < args.max_seq_len:
         parser.error("--cache-tokens must be at least --max-seq-len")
 
-    device, dtype = default_device()
+    import uvicorn
+
+    from smol_infer.server.app import create_app
+
     tokenizer = load_tokenizer(args.model)
-    model = load_model(args.model, device, dtype, gguf=args.gguf)
-    engine = GenerationEngine(
-        model,
-        CacheManager(
-            model.cache_layers(),
-            CacheConfig(
-                num_blocks=-(-args.cache_tokens // CACHE_BLOCK_SIZE),
-                block_size=CACHE_BLOCK_SIZE,
-                max_requests=args.max_requests,
-                enable_prefix_caching=args.prefix_caching,
-                num_state_snapshots=args.state_snapshots,
-                max_chunk_tokens=args.chunk_tokens,
-            ),
-            device=device,
-        ),
+    token_budget = max(_DEFAULT_SCHEDULER.max_forward_tokens, args.chunk_tokens)
+    engine = load_engine(
+        args,
         SchedulerConfig(
             max_active_requests=args.max_requests,
-            max_round_tokens=max(1024, args.chunk_tokens),
-            max_forward_tokens=max(1024, args.chunk_tokens),
+            max_round_tokens=token_budget,
+            max_forward_tokens=token_budget,
             max_prefill_tokens=args.chunk_tokens,
             prefill_chunk_size=args.chunk_tokens,
             max_seq_len=args.max_seq_len,
         ),
+        cache_tokens=args.cache_tokens,
+        prefix_caching=args.prefix_caching,
+        state_snapshots=args.state_snapshots,
     )
     app = create_app(
         engine,

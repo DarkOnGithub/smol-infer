@@ -4,7 +4,7 @@
 
 | Part | Responsibility |
 | --- | --- |
-| [`cli.py`](../src/smol_infer/server/cli.py) | Loads the model and sizes the engine. |
+| [`cli.py`](../src/smol_infer/server/cli.py) | Sets server limits and uses the [shared CLI setup](../src/smol_infer/cli_common.py) to load the model and size the cache. |
 | [`app.py`](../src/smol_infer/server/app.py) | Endpoints, chat template, response format, and errors. |
 | [`protocol.py`](../src/smol_infer/server/protocol.py) | Request fields and their OpenAI defaults. |
 | [`async_engine.py`](../src/smol_infer/server/async_engine.py) | Owns the engine thread. |

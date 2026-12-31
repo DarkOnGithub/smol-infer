@@ -1,24 +1,14 @@
 """Generate text locally or serve an OpenAI-compatible API."""
 
 import argparse
-from math import ceil
 from typing import cast
 
-from smol_infer.config.cache_config import CacheConfig
+from smol_infer.cli_common import add_model_arguments, load_engine, load_stop_token_ids
 from smol_infer.config.sampling_params import SamplingParams
 from smol_infer.config.scheduler_config import SchedulerConfig
 from smol_infer.config.utils import get_stop_token_ids
-from smol_infer.device import default_device
-from smol_infer.engine.cache.cache_manager import CacheManager
-from smol_infer.engine.generation import GenerationEngine
-from smol_infer.model import load_model, load_tokenizer
-from smol_infer.server.cli import (
-    CACHE_BLOCK_SIZE,
-    add_model_arguments,
-    add_server_arguments,
-    load_stop_token_ids,
-    serve,
-)
+from smol_infer.model import load_tokenizer
+from smol_infer.server.cli import add_server_arguments, serve
 
 
 def _generate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
@@ -46,27 +36,22 @@ def _generate(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None
     if not tokens:
         parser.error("the prompt must contain at least one token")
 
-    device, dtype = default_device()
-    model = load_model(args.model, device, dtype, gguf=args.gguf)
-    stop_ids = get_stop_token_ids(tokenizer, model.model_config.get_text_config())
-    stop_ids = stop_ids.union(load_stop_token_ids(args.model))
     length = len(tokens) + args.max_tokens
-    cache = CacheManager(
-        model.cache_layers(),
-        CacheConfig(
-            num_blocks=ceil(length / CACHE_BLOCK_SIZE),
-            block_size=CACHE_BLOCK_SIZE,
-            max_requests=1,
+    engine = load_engine(
+        args,
+        SchedulerConfig(
+            max_active_requests=1, max_prefill_requests=1, max_seq_len=length
         ),
-        device=device,
-    )
-    engine = GenerationEngine(
-        model,
-        cache,
-        SchedulerConfig(max_active_requests=1, max_prefill_requests=1, max_seq_len=length),
+        cache_tokens=length,
     )
     try:
-        state = engine.submit("main", tokens, args.max_tokens, stop_ids, sampling=sampling)
+        config = engine.model.model_config.get_text_config()
+        stop_ids = get_stop_token_ids(tokenizer, config).union(
+            load_stop_token_ids(args.model)
+        )
+        state = engine.submit(
+            "main", tokens, args.max_tokens, stop_ids, sampling=sampling
+        )
         while engine.has_pending:
             engine.step()
         print(tokenizer.decode(state.output_token_ids, skip_special_tokens=True))
