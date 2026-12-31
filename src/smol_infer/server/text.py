@@ -9,7 +9,12 @@ from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 from transformers import PreTrainedTokenizerBase
 
-from smol_infer.server.tool_calls import GEMMA_QUOTE
+from smol_infer.server.tool_calls import (
+    GEMMA_QUOTE,
+    GemmaCall,
+    InklingCall,
+    ToolCallStream,
+)
 
 type Section = Literal["header", "channel", "text", "thinking", "tool_call", "quote"]
 
@@ -45,12 +50,13 @@ def find_section_tokens(tokenizer: PreTrainedTokenizerBase) -> dict[int, Section
 
 
 class Piece(NamedTuple):
-    """Some text or thinking of a reply, or all of one tool call."""
+    """Some text or thinking of a reply, or some of a tool call's JSON arguments."""
 
     section: Section
     text: str
-    # Of a tool call: the name in its header, and how many came before it.
-    name: str = ""
+    # Only in the first piece of a tool call.
+    name: str | None = None
+    # Tool calls before this one.
     index: int = 0
 
 
@@ -118,7 +124,10 @@ class TextStream:
     async def pieces(self, tokens: AsyncIterator[int]) -> AsyncGenerator[Piece]:
         """Yield nonempty pieces. The caller closes ``tokens``."""
         section: Section = "text"
-        name = call = ""
+        name = ""
+        call: ToolCallStream | None = None
+        # Whether the first piece of the current call was sent.
+        is_named = False
         num_calls = 0
         async for token in tokens:
             self.num_tokens += 1
@@ -126,21 +135,31 @@ class TextStream:
                 self.finish_reason = "tool_calls" if num_calls else "stop"
                 break
             following = self._section_tokens.get(token)
-            if following == "quote":
-                call += GEMMA_QUOTE
-                continue
-            if following is not None:
+            if following is not None and following != "quote":
                 if text := self._stops.flush():
                     yield Piece("text", text)
-                if section == "tool_call":
-                    yield Piece("tool_call", call, name, num_calls)
+                if call is not None:
+                    text = call.finish()
+                    if not is_named:
+                        yield Piece("tool_call", text, call.name or "", num_calls)
+                    elif text:
+                        yield Piece("tool_call", text, index=num_calls)
                     num_calls += 1
-                if following in ("header", "channel"):
+                    call = None
+                if following == "tool_call":
+                    is_gemma = "quote" in self._section_tokens.values()
+                    call = GemmaCall() if is_gemma else InklingCall(name.strip())
+                    is_named = False
+                elif following in ("header", "channel"):
                     name = ""
-                section, call = following, ""
+                section = following
                 continue
             # None while a character is incomplete.
-            decoded = self._decoder.step(self._tokenizer, token)
+            decoded = (
+                GEMMA_QUOTE
+                if following == "quote"
+                else self._decoder.step(self._tokenizer, token)
+            )
             if not decoded:
                 continue
             if section == "header":
@@ -152,8 +171,13 @@ class TextStream:
                     section = "thinking"
                     if thinking:
                         yield Piece("thinking", thinking)
-            elif section == "tool_call":
-                call += decoded
+            elif call is not None:
+                text = call.feed(decoded)
+                if not is_named and call.name is not None:
+                    is_named = True
+                    yield Piece("tool_call", text, call.name, num_calls)
+                elif text:
+                    yield Piece("tool_call", text, index=num_calls)
             elif section == "thinking":
                 yield Piece("thinking", decoded)
             else:

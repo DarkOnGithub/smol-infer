@@ -35,7 +35,6 @@ from smol_infer.server.protocol import (
     GenerationRequest,
 )
 from smol_infer.server.text import Piece, Section, TextStream, find_section_tokens
-from smol_infer.server.tool_calls import parse_tool_call
 
 # Default of OpenAI's completions endpoint; chats may fill the context instead.
 COMPLETION_MAX_TOKENS = 16
@@ -60,12 +59,7 @@ def _join(pieces: Sequence[Piece], section: Section) -> str:
     return "".join(piece.text for piece in pieces if piece.section == section)
 
 
-def _tool_call(piece: Piece) -> dict[str, Any]:
-    try:
-        name, arguments = parse_tool_call(piece.text)
-    except ValueError:
-        # Clients report invalid arguments to the model, which can then try again.
-        name, arguments = piece.name, piece.text
+def _tool_call(name: str, arguments: str) -> dict[str, Any]:
     return {
         "id": f"call_{uuid4().hex}",
         "type": "function",
@@ -77,7 +71,14 @@ def _chat_message(pieces: Sequence[Piece]) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": _join(pieces, "text")}
     if thinking := _join(pieces, "thinking"):
         message["reasoning_content"] = thinking
-    if calls := [_tool_call(x) for x in pieces if x.section == "tool_call"]:
+    calls: list[dict[str, Any]] = []
+    for piece in pieces:
+        if piece.section != "tool_call":
+            continue
+        if piece.name is not None:
+            calls.append(_tool_call(piece.name, ""))
+        calls[-1]["function"]["arguments"] += piece.text
+    if calls:
         message["tool_calls"] = calls
         message["content"] = message["content"] or None
     return {"message": message}
@@ -85,8 +86,12 @@ def _chat_message(pieces: Sequence[Piece]) -> dict[str, Any]:
 
 def _chat_delta(piece: Piece) -> dict[str, Any]:
     if piece.section == "tool_call":
-        call = {"index": piece.index, **_tool_call(piece)}
-        return {"delta": {"tool_calls": [call]}}
+        call = (
+            {"function": {"arguments": piece.text}}
+            if piece.name is None
+            else _tool_call(piece.name, piece.text)
+        )
+        return {"delta": {"tool_calls": [{"index": piece.index, **call}]}}
     field = "reasoning_content" if piece.section == "thinking" else "content"
     return {"delta": {field: piece.text}}
 

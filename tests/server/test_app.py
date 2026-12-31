@@ -14,7 +14,7 @@ from smol_infer.server import create_app
 from smol_infer.server.app import CHAT as CHAT_FORMAT
 from smol_infer.server.protocol import ChatMessage
 from smol_infer.server.text import StopStrings, TextStream, find_section_tokens
-from smol_infer.server.tool_calls import parse_tool_call
+from smol_infer.server.tool_calls import GEMMA_QUOTE, GemmaCall, InklingCall
 from tests.engine.test_generation import make_manager, make_model
 
 MAX_SEQ_LEN = 24
@@ -269,8 +269,12 @@ def test_sections_become_thinking_text_and_tool_calls():
     assert second == {"name": "read", "arguments": "{broken"}
     assert stream.finish_reason == "tool_calls"
     deltas = [CHAT_FORMAT.delta(piece)["delta"] for piece in pieces]
-    indices = [x["tool_calls"][0]["index"] for x in deltas if "tool_calls" in x]
-    assert indices == [0, 1]
+    calls = [x["tool_calls"][0] for x in deltas if "tool_calls" in x]
+    # Only the first part of a call names it, and the arguments come in many.
+    assert [call["index"] for call in calls if "id" in call] == [0, 1]
+    parts = [call["function"]["arguments"] for call in calls if call["index"] == 0]
+    assert len(parts) > 5
+    assert "".join(parts) == first["arguments"]
 
 
 def test_messages_with_tools_reach_the_template():
@@ -282,20 +286,33 @@ def test_messages_with_tools_reach_the_template():
     assert answer.for_template()["tool_call_id"] == "1"
 
 
-def test_gemma_calls_become_json():
-    text = (
-        'call:write{content:<|"|>x = {"a": [1, 2]}, "b"\n<|"|>,'
-        'l:[<|"|>a<|"|>,{b:null}],empty:{},n:-1.5,ok:true}'
-    )
-    name, arguments = parse_tool_call(text)
-    assert name == "write"
-    assert json.loads(arguments) == {
+GEMMA_CALL = (
+    'call:write{content:<|"|>x = {"a": [1, 2]}, "b"\n<|"|>,'
+    'l:[<|"|>a,b<|"|>,{b:null},[]],<|"|>q:k<|"|>:{},empty:{},n:-1.5,ok:true}'
+)
+
+
+@pytest.mark.parametrize("size", [1, 3, 1000])
+def test_gemma_calls_become_json(size):
+    call, parts = GemmaCall(), []
+    for index, text in enumerate(GEMMA_CALL.split(GEMMA_QUOTE)):
+        if index:
+            parts.append(call.feed(GEMMA_QUOTE))
+        parts += [call.feed(text[i : i + size]) for i in range(0, len(text), size)]
+    assert call.name == "write"
+    assert json.loads("".join(parts) + call.finish()) == {
         "content": 'x = {"a": [1, 2]}, "b"\n',
-        "l": ["a", {"b": None}],
+        "l": ["a,b", {"b": None}, []],
+        "q:k": {},
         "empty": {},
         "n": -1.5,
         "ok": True,
     }
-    for broken in ("call:write{a:1", "call:write", '{"name": "a"}', "call:a{b:c}"):
-        with pytest.raises(ValueError):
-            parse_tool_call(broken)
+
+
+@pytest.mark.parametrize("size", [1, 3, 1000])
+def test_inkling_calls_keep_only_their_arguments(size):
+    text = '{"name":"write","args":{"a":{"b":"}} "},"c":{}}}'
+    call = InklingCall("write")
+    parts = [call.feed(text[i : i + size]) for i in range(0, len(text), size)]
+    assert json.loads("".join(parts) + call.finish()) == {"a": {"b": "}} "}, "c": {}}

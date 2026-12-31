@@ -1,62 +1,108 @@
-"""Parse the tool calls that models write into OpenAI's form."""
+"""Turn the tool calls that models write into OpenAI's form, as they arrive."""
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Protocol
 
 # Gemma 4 has a special token for the quotes around strings, which need no escapes.
 GEMMA_QUOTE = '<|"|>'
 
 
-def parse_tool_call(text: str) -> tuple[str, str]:
-    """Return the name and the arguments, as JSON, of one call.
+class ToolCallStream(Protocol):
+    """Convert one call. The results of all calls to it join to the JSON arguments.
 
-    Inkling 2 writes ``{"name": ..., "args": {...}}``, and Gemma 4
-    ``call:name{key:value,...}``. Raises ``ValueError`` for anything else.
+    A malformed call gives malformed JSON, which clients report to the model.
     """
-    try:
-        if text.startswith("call:"):
-            name, _, _ = text.removeprefix("call:").partition("{")
-            arguments, _ = _parse_gemma(text, text.index("{"))
-        else:
-            call = json.loads(text)
-            name, arguments = call["name"], call["args"]
-    except (IndexError, KeyError, TypeError) as error:
-        raise ValueError(f"incomplete tool call {text!r}") from error
-    return name.strip(), json.dumps(arguments, ensure_ascii=False)
+
+    # None until it is known, before which there are no arguments either.
+    name: str | None
+
+    def feed(self, text: str) -> str:
+        """Return the JSON that ``text`` completes."""
+        ...
+
+    def finish(self) -> str:
+        """Return the JSON that was held back."""
+        ...
 
 
-def _parse_gemma(text: str, start: int) -> tuple[Any, int]:
-    """Parse the value at ``start``, and return it with the index after it."""
-    if text.startswith(GEMMA_QUOTE, start):
-        first = start + len(GEMMA_QUOTE)
-        end = text.index(GEMMA_QUOTE, first)
-        return text[first:end], end + len(GEMMA_QUOTE)
-    if text[start] == "{":
-        fields: dict[str, Any] = {}
-        index = start + 1
-        while text[index] != "}":
-            if text.startswith(GEMMA_QUOTE, index):
-                key, index = _parse_gemma(text, index)
-            else:
-                colon = text.index(":", index)
-                key, index = text[index:colon].strip(), colon
-            if text[index] != ":":
-                raise ValueError(f"expected a colon at {index} in {text!r}")
-            fields[key], index = _parse_gemma(text, index + 1)
-            index += text[index] == ","
-        return fields, index + 1
-    if text[start] == "[":
-        items = []
-        index = start + 1
-        while text[index] != "]":
-            item, index = _parse_gemma(text, index)
-            items.append(item)
-            index += text[index] == ","
-        return items, index + 1
-    end = start
-    while text[end] not in ",}]":
-        end += 1
-    # A number, true, false, or null.
-    return json.loads(text[start:end]), end
+class InklingCall:
+    """Inkling 2's ``{"name": ..., "args": {...}}``, after a header with the name."""
+
+    def __init__(self, name: str) -> None:
+        self.name: str | None = name
+        self._in_arguments = False
+        self._held = ""
+
+    def feed(self, text: str) -> str:
+        self._held += text
+        if not self._in_arguments:
+            _, marker, arguments = self._held.partition('"args":')
+            if not marker:
+                return ""
+            self._in_arguments = True
+            self._held = arguments
+        # The last brace belongs to the object around the arguments.
+        ready = self._held.rstrip("} \n")
+        self._held = self._held[len(ready) :]
+        return ready
+
+    def finish(self) -> str:
+        return self._held.rstrip().removesuffix("}")
+
+
+class GemmaCall:
+    """Gemma 4's ``call:name{key:value,...}``, whose keys have no quotes.
+
+    :data:`GEMMA_QUOTE` must arrive as a text of its own.
+    """
+
+    def __init__(self) -> None:
+        self.name: str | None = None
+        self._before = ""
+        # Closing brackets of the open objects and lists.
+        self._closing: list[str] = []
+        self._in_string = False
+        # The key being read, or None outside of keys.
+        self._key: str | None = None
+
+    def feed(self, text: str) -> str:
+        if text == GEMMA_QUOTE:
+            self._in_string = not self._in_string
+            if self._key is not None:
+                # Keys can have quotes too, and get theirs at the colon.
+                return ""
+            return '"'
+        if self._in_string:
+            if self._key is not None:
+                self._key += text
+                return ""
+            return json.dumps(text, ensure_ascii=False)[1:-1]
+        return "".join(map(self._feed_syntax, text))
+
+    def _feed_syntax(self, character: str) -> str:
+        if self.name is None:
+            if character != "{":
+                self._before += character
+                return ""
+            self.name = self._before.strip().removeprefix("call:")
+        elif not self._closing:
+            return ""  # After the end.
+        if self._key is not None and character not in "}]":
+            if character != ":":
+                self._key += character
+                return ""
+            key, self._key = self._key.strip(), None
+            return json.dumps(key, ensure_ascii=False) + ":"
+        if character in "{[":
+            self._closing.append("}" if character == "{" else "]")
+        elif character in "}]":
+            self._closing.pop()
+        # A key follows an opening brace, and a comma between the fields of an object.
+        in_object = bool(self._closing) and self._closing[-1] == "}"
+        self._key = "" if in_object and character in "{," else None
+        return character
+
+    def finish(self) -> str:
+        return ""
