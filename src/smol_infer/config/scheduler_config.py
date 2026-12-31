@@ -1,5 +1,10 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from smol_infer.config.cache_config import CacheConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +26,25 @@ class SchedulerConfig:
     max_seq_len: int = 4096
     max_queue_bypasses: int = 4
     execution_mode: Literal["mixed", "split"] = "mixed"
+
+    @property
+    def forward_budget(self) -> int:
+        """Maximum tokens that can be processed in one forward pass."""
+        return min(self.max_round_tokens, self.max_forward_tokens)
+
+    def validate_workload(
+        self, cache: CacheConfig, *, sliding: bool, num_drafts: int
+    ) -> None:
+        """Validate token budgets and prefill chunks for a cache workload."""
+        decode_budget = min(self.max_round_tokens - 1, self.max_forward_tokens)
+        if num_drafts and decode_budget < 1 + num_drafts:
+            raise ValueError("scheduler token limits leave no room for drafts")
+        chunk = min(self.prefill_chunk_size, self.max_forward_tokens)
+        if sliding and chunk > cache.max_chunk_tokens:
+            raise ValueError(
+                f"prefill chunks of {chunk} tokens exceed the cache's "
+                f"max_chunk_tokens ({cache.max_chunk_tokens})"
+            )
 
     def __post_init__(self) -> None:
         positive = (

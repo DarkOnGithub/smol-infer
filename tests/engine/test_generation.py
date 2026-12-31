@@ -177,8 +177,7 @@ def test_execution_duration_excludes_retirement_poll_delay(monkeypatch):
     )
     engine.submit("timed", [1, 2, 3], 1)
     assert engine.submit_forward()
-    submitted = engine._inflight
-    assert submitted is not None
+    submitted = engine._inflight[0]
     monkeypatch.setattr(
         "smol_infer.engine.generation.generation.perf_counter",
         lambda: submitted.started_at + 100.0,
@@ -805,8 +804,7 @@ def test_unknown_device_completion_holds_cache_until_later_stream_wait():
     )
     state = engine.submit("unknown", [1, 2], 2)
     assert engine.submit_forward()
-    submitted = engine._inflight
-    assert submitted is not None
+    submitted = engine._inflight[0]
     submitted.error = RuntimeError("event record failed")
     submitted.completion_unknown = True
 
@@ -824,7 +822,7 @@ def test_unknown_device_completion_holds_cache_until_later_stream_wait():
     usage = engine.group_usage
     with pytest.raises(RuntimeError, match="completion has not been confirmed"):
         engine.retire_forward(wait=True)
-    assert engine._inflight is submitted
+    assert engine._inflight[0] is submitted
     assert state.cache is cache
     assert engine.group_usage == usage
     assert released == []
@@ -914,7 +912,7 @@ def run_overlapped(engine):
     count = 0
     while engine.has_pending:
         engine.step()
-        count += engine._inflight is not None
+        count += bool(engine._inflight)
     return count
 
 
@@ -998,7 +996,7 @@ def test_ending_or_failing_with_two_forwards_in_flight(monkeypatch):
         engine.step()
         with pytest.raises(RuntimeError, match="injected failure"):
             engine.step()
-    assert engine._inflight is None
+    assert not engine._inflight
     run_overlapped(engine)
     assert kept.output_token_ids == expected[0]
 

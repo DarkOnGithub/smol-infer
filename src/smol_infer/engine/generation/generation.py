@@ -60,19 +60,11 @@ class GenerationEngine:
         self.config = config
         self.drafter = drafter
         self._num_drafts = drafter.num_tokens if drafter is not None else 0
-        # One token of each round is held back for prefill.
-        decode_budget = min(config.max_round_tokens - 1, config.max_forward_tokens)
-        if self._num_drafts and decode_budget < 1 + self._num_drafts:
-            raise ValueError("scheduler token limits leave no room for drafts")
-        chunk = min(config.prefill_chunk_size, config.max_forward_tokens)
-        if (
-            cache_manager.has_sliding_groups
-            and chunk > cache_manager.config.max_chunk_tokens
-        ):
-            raise ValueError(
-                f"prefill chunks of {chunk} tokens exceed the cache's "
-                f"max_chunk_tokens ({cache_manager.config.max_chunk_tokens})"
-            )
+        config.validate_workload(
+            cache_manager.config,
+            sliding=cache_manager.has_sliding_groups,
+            num_drafts=self._num_drafts,
+        )
         self.scheduler = Scheduler(cache_manager, config, self._num_drafts)
         self.runner = ModelRunner(
             model,
@@ -88,11 +80,10 @@ class GenerationEngine:
             and drafter is None
             and config.execution_mode == "mixed"
         )
-        self._inflight: SubmittedForward | None = None
-        # Launched after the one in flight, with its samples as inputs.
-        self._ahead: SubmittedForward | None = None
-        # Forwards of the current scheduling round that are not yet submitted.
-        self._pending_plans: deque[BatchPlan] = deque()
+        # Retire in launch order. Only overlap can enqueue a second forward.
+        self._inflight: deque[SubmittedForward] = deque()
+        # Split rounds defer their prefill until decode retires.
+        self._pending_prefill: BatchPlan | None = None
         self._closed = False
 
     @property
@@ -101,12 +92,7 @@ class GenerationEngine:
 
     @property
     def has_pending(self) -> bool:
-        return bool(
-            self.scheduler.waiting_count
-            or self.scheduler.active_count
-            or self._inflight is not None
-            or self._pending_plans
-        )
+        return bool(self.scheduler.states or self._pending_prefill)
 
     def submit(
         self,
@@ -184,37 +170,31 @@ class GenerationEngine:
     def submit_forward(self) -> bool:
         """Submit the next forward in one round without waiting for completion."""
         self._ensure_open()
-        if self._inflight is not None:
+        if self._inflight:
             raise RuntimeError(
                 "retire the outstanding forward before submitting another"
             )
-        schedule_duration = 0.0
-        if not self._pending_plans:
-            scheduled_at = perf_counter()
-            self.scheduler.admit_waiting(scheduled_at)
-            self._pending_plans.extend(self.scheduler.plan_round())
-            schedule_duration = perf_counter() - scheduled_at
-
-        while self._pending_plans:
-            plan = self._pending_plans.popleft()
-            # A request may have been cancelled after the round was planned.
+        if self._pending_prefill is not None:
+            plan = self._pending_prefill
+            self._pending_prefill = None
+            # Only deferred work can have been cancelled since planning.
             work = tuple(
-                item
-                for item in plan.work
-                if item.state.status == RequestStatus.ACTIVE
-                and item.state.cache is not None
+                item for item in plan.work if item.state.status == RequestStatus.ACTIVE
             )
             if not work:
-                continue
-            if len(work) != len(plan.work):
-                plan = BatchPlan(plan.kind, work)
-            try:
-                self._inflight = self._launch(plan, schedule_duration)
-            except BaseException:
-                self._pending_plans.clear()
-                raise
+                return False
+            self._launch(BatchPlan(plan.kind, work), 0.0)
             return True
-        return False
+
+        scheduled_at = perf_counter()
+        self.scheduler.admit_waiting(scheduled_at)
+        plans = self.scheduler.plan_round()
+        if not plans:
+            return False
+        self._launch(plans[0], perf_counter() - scheduled_at)
+        if len(plans) == 2:
+            self._pending_prefill = plans[1]
+        return True
 
     def _submit_ahead(self) -> None:
         """Launch the forward after the one in flight, if it can be planned now.
@@ -224,7 +204,7 @@ class GenerationEngine:
         A request may turn out to have sampled a stop token. Its part of the next
         forward is then wasted, and its cache is held until that retires.
         """
-        current = self._inflight
+        current = self._inflight[0]
         # An earlier attempt may have raised after committing.
         if current.error is not None or current.is_committed:
             return
@@ -238,16 +218,17 @@ class GenerationEngine:
         self.scheduler.admit_waiting(scheduled_at)
         plan = self.scheduler.plan_ahead()
         if plan is not None:
-            self._ahead = self._launch(plan, perf_counter() - scheduled_at, current)
+            self._launch(plan, perf_counter() - scheduled_at, current)
 
     def _launch(
         self,
         plan: BatchPlan,
         schedule_duration: float,
         previous: SubmittedForward | None = None,
-    ) -> SubmittedForward:
+    ) -> None:
         usage_before = self.group_usage if self.telemetry is not None else ()
         submitted = self.runner.submit(plan, previous)
+        self._inflight.append(submitted)
         submitted.schedule_duration = schedule_duration
         if self.telemetry is not None:
             usage = self.group_usage
@@ -257,24 +238,23 @@ class GenerationEngine:
                 ),
                 group_usage=usage,
             )
-        return submitted
 
     def retire_forward(self, wait: bool = False) -> list[TokenOutput]:
         """Retire completed work; a failed/abandoned forward never commits."""
-        submitted = self._inflight
-        if submitted is None:
+        if not self._inflight:
             return []
+        submitted = self._inflight[0]
         polled_at = perf_counter()
         if not submitted.poll_completion(wait):
             return []
 
-        self._inflight, self._ahead = self._ahead, None
+        self._inflight.popleft()
         retired_at = perf_counter()
         submitted.wait_duration = retired_at - polled_at
         try:
             emitted = self._commit(submitted)
         except BaseException:
-            self._pending_plans.clear()
+            self._pending_prefill = None
             self._record(submitted, retired_at, succeeded=False)
             raise
         self._record(submitted, retired_at, succeeded=True)
@@ -292,34 +272,35 @@ class GenerationEngine:
                 self._release_if_ended(item.state)
             raise submitted.error
 
-        num_drafts = submitted.num_drafts
         new_tokens = submitted.new_tokens()
-        emitted: list[TokenOutput] = []
-        # How many of its tokens each request keeps in the cache.
-        counts = [item.token_count for item in work]
-        # Cancelled, or finished by the forward before this one.
-        ended = [item.state.status != RequestStatus.ACTIVE for item in work]
-        for index, item in enumerate(work):
-            state = item.state
-            if state.status != RequestStatus.ACTIVE:
-                continue
-            state.has_unread_output = False
-            tokens = new_tokens.get(state.request_id, [])
-            if num_drafts:
-                state.stats.drafted_tokens += num_drafts
-                state.stats.accepted_tokens += len(tokens) - 1
-                # The last new token has not been processed, but the one before
-                # the drafts has.
-                counts[index] = len(tokens)
-            emitted += self._publish(state, tokens)
-        if num_drafts:
+        if submitted.num_drafts:
+            # Rewind the whole batch before committing any row. The token before
+            # the drafts was processed, but the last new token was not.
+            counts = [
+                len(new_tokens[item.state.request_id])
+                if item.state.status == RequestStatus.ACTIVE
+                else item.token_count
+                for item in work
+            ]
             self.runner.keep_tokens(submitted, counts)
 
-        for item, count, had_ended in zip(work, counts, ended):
+        emitted: list[TokenOutput] = []
+        for item in work:
             state = item.state
-            if had_ended:
+            if state.status != RequestStatus.ACTIVE:
+                # Cancelled, or finished by the previous overlapping forward.
                 self._release_if_ended(state)
                 continue
+
+            state.has_unread_output = False
+            count = item.token_count
+            if item.sample:
+                tokens = new_tokens[state.request_id]
+                if submitted.num_drafts:
+                    count = len(tokens)
+                    state.stats.drafted_tokens += submitted.num_drafts
+                    state.stats.accepted_tokens += count - 1
+                self._publish(state, tokens, emitted)
             # Tokens after a stop token were never published, so there is nothing
             # to index their blocks by.
             if (
@@ -340,15 +321,15 @@ class GenerationEngine:
     def _is_in_flight(self, state: RequestState) -> bool:
         return any(
             item.state is state
-            for submitted in (self._inflight, self._ahead)
-            if submitted is not None
+            for submitted in self._inflight
             for item in submitted.plan.work
         )
 
     @staticmethod
-    def _publish(state: RequestState, tokens: Sequence[int]) -> list[TokenOutput]:
+    def _publish(
+        state: RequestState, tokens: Sequence[int], emitted: list[TokenOutput]
+    ) -> None:
         """Append new tokens until one ends the request."""
-        emitted: list[TokenOutput] = []
         for token_id in tokens:
             timestamp = perf_counter()
             state.output_token_ids.append(token_id)
@@ -365,7 +346,6 @@ class GenerationEngine:
                     len(state.output_token_ids),
                 )
                 break
-        return emitted
 
     def step(self) -> list[TokenOutput]:
         """Run and retire one scheduling round, including both split forwards.
@@ -373,18 +353,15 @@ class GenerationEngine:
         With overlap, this leaves the next round in flight, and can return nothing
         for a round whose requests all turned out to have ended.
         """
-        if self._overlap:
-            if self._inflight is None and not self.submit_forward():
-                return []
-            self._submit_ahead()
-            return self.retire_forward(wait=True)
-        if self._inflight is not None:
+        if self._inflight and not self._overlap:
             raise RuntimeError("retire the outstanding forward before calling step")
-        outputs: list[TokenOutput] = []
-        submitted = self.submit_forward()
-        while submitted:
+        if not self._inflight and not self.submit_forward():
+            return []
+        if self._overlap:
+            self._submit_ahead()
+        outputs = self.retire_forward(wait=True)
+        if self._pending_prefill is not None and self.submit_forward():
             outputs.extend(self.retire_forward(wait=True))
-            submitted = bool(self._pending_plans) and self.submit_forward()
         return outputs
 
     def cancel(self, request_id: str) -> None:
@@ -405,13 +382,13 @@ class GenerationEngine:
         for request_id in tuple(self.scheduler.states):
             self.cancel(request_id)
         try:
-            while self._inflight is not None:
+            while self._inflight:
                 self.retire_forward(wait=True)
         finally:
-            if self._inflight is None:
+            if not self._inflight:
                 for state in tuple(self.scheduler.states.values()):
                     self.scheduler.release(state)
-                self._pending_plans.clear()
+                self._pending_prefill = None
                 self._closed = True
 
     def _record(
