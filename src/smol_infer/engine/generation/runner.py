@@ -5,7 +5,6 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from itertools import takewhile
 from time import perf_counter
 
 import torch
@@ -82,11 +81,16 @@ class SubmittedForward:
             return {}
         # Each row holds a request's drafts, then the model's tokens.
         rows = self.sample_buffer.view(len(self.sample_request_ids), -1).tolist()
+        if not self.num_drafts:
+            return dict(zip(self.sample_request_ids, rows))
+
         tokens: dict[str, list[int]] = {}
         for request_id, row in zip(self.sample_request_ids, rows):
             drafts, sampled = row[: self.num_drafts], row[self.num_drafts :]
-            agreed = takewhile(lambda pair: pair[0] == pair[1], zip(drafts, sampled))
-            tokens[request_id] = sampled[: 1 + sum(1 for _ in agreed)]
+            agreed = 0
+            while agreed < len(drafts) and drafts[agreed] == sampled[agreed]:
+                agreed += 1
+            tokens[request_id] = sampled[: agreed + 1]
         return tokens
 
     def poll_completion(self, wait: bool) -> bool:
@@ -156,116 +160,14 @@ class ModelRunner:
             for item in plan.work
         )
         reserved_at = perf_counter()
-        token_ids: list[int] = []
-        positions: list[int] = []
-        sample_states: list[RequestState] = []
-        sample_rows: list[int] = []
-        # Where this forward's inputs are rows of the previous one's samples.
-        unread_rows: list[int] = []
-        unread_offsets: list[int] = []
-        previous_rows: dict[str, int] = {}
-        if previous is not None:
-            previous_rows = {
-                request_id: row
-                for row, request_id in enumerate(previous.sample_request_ids)
-            }
-        offset = 0
-        for item in plan.work:
-            state = item.state
-            cursor = state.cache.cached_seq_len
-            if state.has_unread_output:
-                token_ids.append(0)
-                unread_rows.append(previous_rows[state.request_id])
-                unread_offsets.append(offset)
-            else:
-                # Drafts are not known on the host, only the token before them.
-                token_ids += state.known_tokens(cursor, cursor + item.token_count)
-            positions += range(cursor, cursor + item.token_count)
-            if item.sample:
-                sample_states.append(state)
-                sample_rows.append(offset + item.token_count - 1)
-            offset += item.token_count
-
-        is_decode = plan.kind == ForwardKind.DECODE
-        decode_tokens = plan.work[0].token_count if is_decode else 1
-        num_drafts = decode_tokens - 1
-        sampling_inputs = upload_sampling_inputs(
-            sample_states, self.device, decode_tokens
-        )
-        if unread_rows and unread_rows == list(range(len(token_ids))):
-            input_ids = previous.sampled_tokens[: len(token_ids)]
-        else:
-            input_ids = upload(token_ids, self.device)
-            if unread_rows:
-                rows, offsets = upload([unread_rows, unread_offsets], self.device)
-                input_ids[offsets] = previous.sampled_tokens[rows]
-        position_ids = upload(positions, self.device)
-        decode_run: DecodeRun | None = None
-        sampled_tokens: Tensor | None = None
-        sample_buffer: Tensor | None = None
-        sample_request_ids = tuple(state.request_id for state in sample_states)
-        error: BaseException | None = None
-        completion_unknown = False
+        prepared = self._prepare(plan, previous)
         prepared_at = perf_counter()
-        try:
-            with execution_timer or nullcontext():
-                drafts = None
-                if num_drafts:
-                    drafts = self.drafter.draft(
-                        sample_states, input_ids, sampling_inputs
-                    )
-                    input_ids = torch.cat((input_ids[:, None], drafts), dim=1).flatten()
-                if is_decode:
-                    decode_run = self.decode_graphs.run(
-                        input_ids, position_ids, metadata
-                    )
-                    logits, hidden_states = decode_run.outputs
-                else:
-                    logits, hidden_states = self._forward(
-                        input_ids, position_ids, metadata, sample_rows
-                    )
-                if self.drafter is not None:
-                    self.drafter.follow(
-                        plan.work, input_ids, position_ids, metadata, hidden_states
-                    )
-                if logits is not None:
-                    sampled_tokens = sample_tokens(logits, sampling_inputs)
-                    if drafts is not None:
-                        sampled_tokens = torch.cat(
-                            (drafts, sampled_tokens.view(-1, decode_tokens)), dim=1
-                        )
-                    sample_buffer = torch.empty_like(
-                        sampled_tokens,
-                        device="cpu",
-                        pin_memory=stream is not None,
-                    )
-                    sample_buffer.copy_(sampled_tokens, non_blocking=stream is not None)
-        except BaseException as caught:  # noqa: BLE001 - deferred until device retirement
-            error = caught
-        finally:
-            if event is not None:
-                try:
-                    event.record(stream)
-                except BaseException as event_error:  # Retain ownership.
-                    if error is None:
-                        error = event_error
-                    else:
-                        # Only the first error reaches the caller.
-                        logger.error(
-                            "completion event failed after a forward error",
-                            exc_info=event_error,
-                        )
-                    try:
-                        stream.synchronize()
-                    except BaseException as sync_error:
-                        completion_unknown = True
-                        logger.error(
-                            "cannot confirm forward completion; keeping its cache blocks",
-                            exc_info=sync_error,
-                        )
-                    else:
-                        event = None
-
+        sample_request_ids = prepared[6]
+        num_drafts = prepared[5]
+        decode_run, sampled_tokens, sample_buffer, error = self._dispatch(
+            plan, metadata, prepared, execution_timer
+        )
+        event, error, completion_unknown = self._complete(event, stream, error)
         dispatched_at = perf_counter()
         return SubmittedForward(
             plan,
@@ -285,6 +187,157 @@ class ModelRunner:
             decode_run=decode_run,
             sampled_tokens=sampled_tokens,
         )
+
+    def _prepare(
+        self, plan: BatchPlan, previous: SubmittedForward | None
+    ) -> tuple[Tensor, Tensor, list[RequestState], list[int], Tensor, int, tuple[str, ...]]:
+        """Pack host inputs and upload sampling inputs for one forward."""
+        token_ids: list[int] = []
+        positions: list[int] = []
+        sample_states: list[RequestState] = []
+        sample_rows: list[int] = []
+        unread_rows: list[int] = []
+        unread_offsets: list[int] = []
+        previous_rows = (
+            {
+                request_id: row
+                for row, request_id in enumerate(previous.sample_request_ids)
+            }
+            if previous is not None
+            else {}
+        )
+        offset = 0
+        for item in plan.work:
+            state = item.state
+            cursor = state.cache.cached_seq_len
+            if state.has_unread_output:
+                token_ids.append(0)
+                unread_rows.append(previous_rows[state.request_id])
+                unread_offsets.append(offset)
+            else:
+                token_ids += state.known_tokens(cursor, cursor + item.token_count)
+            positions += range(cursor, cursor + item.token_count)
+            if item.sample:
+                sample_states.append(state)
+                sample_rows.append(offset + item.token_count - 1)
+            offset += item.token_count
+
+        is_decode = plan.kind == ForwardKind.DECODE
+        decode_tokens = plan.work[0].token_count if is_decode else 1
+        sampling_inputs = upload_sampling_inputs(
+            sample_states, self.device, decode_tokens
+        )
+        if unread_rows and unread_rows == list(range(len(token_ids))):
+            input_ids = previous.sampled_tokens[: len(token_ids)]
+        else:
+            input_ids = upload(token_ids, self.device)
+            if unread_rows:
+                rows, offsets = upload([unread_rows, unread_offsets], self.device)
+                input_ids[offsets] = previous.sampled_tokens[rows]
+        return (
+            input_ids,
+            upload(positions, self.device),
+            sample_states,
+            sample_rows,
+            sampling_inputs,
+            decode_tokens - 1,
+            tuple(state.request_id for state in sample_states),
+        )
+
+    def _dispatch(
+        self,
+        plan: BatchPlan,
+        metadata: tuple[CacheMetadata, ...],
+        prepared: tuple[
+            Tensor, Tensor, list[RequestState], list[int], Tensor, int, tuple[str, ...]
+        ],
+        execution_timer: Timer | None,
+    ) -> tuple[
+        DecodeRun | None, Tensor | None, Tensor | None, BaseException | None
+    ]:
+        """Run the model and stage sampled tokens for host completion."""
+        (
+            input_ids,
+            position_ids,
+            sample_states,
+            sample_rows,
+            sampling_inputs,
+            num_drafts,
+            _,
+        ) = prepared
+        is_decode = plan.kind == ForwardKind.DECODE
+        decode_tokens = plan.work[0].token_count if is_decode else 1
+        decode_run = None
+        sampled_tokens = None
+        sample_buffer = None
+        error = None
+        logits = None
+        hidden_states = None
+        try:
+            with execution_timer or nullcontext():
+                drafts = None
+                if num_drafts:
+                    drafts = self.drafter.draft(sample_states, input_ids, sampling_inputs)
+                    input_ids = torch.cat((input_ids[:, None], drafts), dim=1).flatten()
+                if is_decode:
+                    decode_run = self.decode_graphs.run(input_ids, position_ids, metadata)
+                    logits, hidden_states = decode_run.outputs
+                else:
+                    logits, hidden_states = self._forward(
+                        input_ids, position_ids, metadata, sample_rows
+                    )
+                if self.drafter is not None:
+                    self.drafter.follow(
+                        plan.work, input_ids, position_ids, metadata, hidden_states
+                    )
+                if logits is not None:
+                    sampled_tokens = sample_tokens(logits, sampling_inputs)
+                    if drafts is not None:
+                        sampled_tokens = torch.cat(
+                            (drafts, sampled_tokens.view(-1, decode_tokens)), dim=1
+                        )
+                    sample_buffer = torch.empty_like(
+                        sampled_tokens,
+                        device="cpu",
+                        pin_memory=self.device.type != "cpu",
+                    )
+                    sample_buffer.copy_(
+                        sampled_tokens, non_blocking=self.device.type != "cpu"
+                    )
+        except BaseException as caught:  # noqa: BLE001 - deferred until device retirement
+            error = caught
+        return decode_run, sampled_tokens, sample_buffer, error
+
+    def _complete(
+        self,
+        event: torch.Event | None,
+        stream: torch.Stream | None,
+        error: BaseException | None,
+    ) -> tuple[torch.Event | None, BaseException | None, bool]:
+        """Record device completion, synchronizing only if recording fails."""
+        completion_unknown = False
+        if event is not None:
+            try:
+                event.record(stream)
+            except BaseException as event_error:  # Retain ownership.
+                if error is None:
+                    error = event_error
+                else:
+                    logger.error(
+                        "completion event failed after a forward error",
+                        exc_info=event_error,
+                    )
+                try:
+                    stream.synchronize()
+                except BaseException as sync_error:
+                    completion_unknown = True
+                    logger.error(
+                        "cannot confirm forward completion; keeping its cache blocks",
+                        exc_info=sync_error,
+                    )
+                else:
+                    event = None
+        return event, error, completion_unknown
 
     @torch.inference_mode()
     def keep_tokens(self, submitted: SubmittedForward, counts: Sequence[int]) -> None:
