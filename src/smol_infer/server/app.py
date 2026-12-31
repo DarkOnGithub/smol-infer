@@ -8,6 +8,7 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
     Callable,
+    Collection,
     Coroutine,
     Mapping,
     Sequence,
@@ -34,6 +35,7 @@ from smol_infer.server.protocol import (
     GenerationRequest,
 )
 from smol_infer.server.text import Piece, Section, TextStream, find_section_tokens
+from smol_infer.server.tool_calls import parse_tool_call
 
 # Default of OpenAI's completions endpoint; chats may fill the context instead.
 COMPLETION_MAX_TOKENS = 16
@@ -60,9 +62,8 @@ def _join(pieces: Sequence[Piece], section: Section) -> str:
 
 def _tool_call(piece: Piece) -> dict[str, Any]:
     try:
-        call = json.loads(piece.text)
-        name, arguments = call["name"], json.dumps(call["args"], ensure_ascii=False)
-    except ValueError, KeyError, TypeError:
+        name, arguments = parse_tool_call(piece.text)
+    except ValueError:
         # Clients report invalid arguments to the model, which can then try again.
         name, arguments = piece.name, piece.text
     return {
@@ -115,14 +116,16 @@ def create_app(
     tokenizer: PreTrainedTokenizerBase,
     model_name: str,
     api_key: str | None = None,
+    stop_token_ids: Collection[int] = (),
 ) -> FastAPI:
     """Serve ``engine`` as ``model_name``. The app owns it, and closes it on exit.
 
     With ``api_key``, every endpoint requires it as a bearer token.
+    ``stop_token_ids`` end replies like the end tokens of the tokenizer and model.
     """
     async_engine = AsyncEngine(engine)
     text_config = engine.model.model_config.get_text_config()
-    stop_token_ids = get_stop_token_ids(tokenizer, text_config)
+    all_stop_token_ids = get_stop_token_ids(tokenizer, text_config) | {*stop_token_ids}
     section_tokens = find_section_tokens(tokenizer)
     vocab_size = get_int_config(text_config, "vocab_size")
     max_seq_len = engine.config.max_seq_len
@@ -233,14 +236,14 @@ def create_app(
         stream = TextStream(
             tokenizer.backend_tokenizer,
             prompt,
-            stop_token_ids,
+            all_stop_token_ids,
             body.stops,
             section_tokens,
         )
 
         async def generate() -> AsyncGenerator[Piece]:
             tokens = async_engine.generate(
-                request_id, prompt, max_tokens, stop_token_ids, body.sampling
+                request_id, prompt, max_tokens, all_stop_token_ids, body.sampling
             )
             # Closing them cancels the request, after a stop string or a disconnect.
             async with aclosing(tokens), aclosing(stream.pieces(tokens)) as pieces:

@@ -9,25 +9,39 @@ from tokenizers import Tokenizer
 from tokenizers.decoders import DecodeStream
 from transformers import PreTrainedTokenizerBase
 
-type Section = Literal["header", "text", "thinking", "tool_call"]
+from smol_infer.server.tool_calls import GEMMA_QUOTE
 
-# Inkling 2 divides a reply into messages, each with a header that can name a tool.
-# These special tokens start the sections named here.
-_SECTION_TOKENS: dict[str, Section] = {
-    "<|message_model|>": "header",
-    "<|content_text|>": "text",
-    "<|content_thinking|>": "thinking",
-    "<|content_invoke_tool_json|>": "tool_call",
-    "<|end_message|>": "header",
-}
+type Section = Literal["header", "channel", "text", "thinking", "tool_call", "quote"]
+
+# Special tokens that start the sections named here, by model.
+_SECTION_TOKENS: tuple[dict[str, Section], ...] = (
+    # Inkling 2 divides a reply into messages, whose headers can name a tool.
+    {
+        "<|message_model|>": "header",
+        "<|content_text|>": "text",
+        "<|content_thinking|>": "thinking",
+        "<|content_invoke_tool_json|>": "tool_call",
+        "<|end_message|>": "header",
+    },
+    # Gemma 4 only marks what is not text. The first line of a channel is its name.
+    {
+        "<|channel>": "channel",
+        "<channel|>": "text",
+        "<|tool_call>": "tool_call",
+        "<tool_call|>": "text",
+        # Part of a call, not a section.
+        GEMMA_QUOTE: "quote",
+    },
+)
 
 
 def find_section_tokens(tokenizer: PreTrainedTokenizerBase) -> dict[int, Section]:
     """Return which tokens start which section of a reply, if the model has any."""
     token_ids = tokenizer.get_added_vocab()
-    if not _SECTION_TOKENS.keys() <= token_ids.keys():
-        return {}
-    return {token_ids[token]: section for token, section in _SECTION_TOKENS.items()}
+    for sections in _SECTION_TOKENS:
+        if sections.keys() <= token_ids.keys():
+            return {token_ids[token]: section for token, section in sections.items()}
+    return {}
 
 
 class Piece(NamedTuple):
@@ -111,13 +125,17 @@ class TextStream:
             if token in self._stop_token_ids:
                 self.finish_reason = "tool_calls" if num_calls else "stop"
                 break
-            if (following := self._section_tokens.get(token)) is not None:
+            following = self._section_tokens.get(token)
+            if following == "quote":
+                call += GEMMA_QUOTE
+                continue
+            if following is not None:
                 if text := self._stops.flush():
                     yield Piece("text", text)
                 if section == "tool_call":
                     yield Piece("tool_call", call, name, num_calls)
                     num_calls += 1
-                if following == "header":
+                if following in ("header", "channel"):
                     name = ""
                 section, call = following, ""
                 continue
@@ -127,6 +145,13 @@ class TextStream:
                 continue
             if section == "header":
                 name += decoded
+            elif section == "channel":
+                name += decoded
+                _, newline, thinking = name.partition("\n")
+                if newline:
+                    section = "thinking"
+                    if thinking:
+                        yield Piece("thinking", thinking)
             elif section == "tool_call":
                 call += decoded
             elif section == "thinking":

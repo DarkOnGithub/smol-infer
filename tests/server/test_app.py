@@ -14,6 +14,7 @@ from smol_infer.server import create_app
 from smol_infer.server.app import CHAT as CHAT_FORMAT
 from smol_infer.server.protocol import ChatMessage
 from smol_infer.server.text import StopStrings, TextStream, find_section_tokens
+from smol_infer.server.tool_calls import parse_tool_call
 from tests.engine.test_generation import make_manager, make_model
 
 MAX_SEQ_LEN = 24
@@ -279,3 +280,22 @@ def test_messages_with_tools_reach_the_template():
     assert converted["function"] == {"name": "read", "arguments": {"path": "a"}}
     answer = ChatMessage(role="tool", content="text", tool_call_id="1")
     assert answer.for_template()["tool_call_id"] == "1"
+
+
+def test_gemma_calls_become_json():
+    text = (
+        'call:write{content:<|"|>x = {"a": [1, 2]}, "b"\n<|"|>,'
+        'l:[<|"|>a<|"|>,{b:null}],empty:{},n:-1.5,ok:true}'
+    )
+    name, arguments = parse_tool_call(text)
+    assert name == "write"
+    assert json.loads(arguments) == {
+        "content": 'x = {"a": [1, 2]}, "b"\n',
+        "l": ["a", {"b": None}],
+        "empty": {},
+        "n": -1.5,
+        "ok": True,
+    }
+    for broken in ("call:write{a:1", "call:write", '{"name": "a"}', "call:a{b:c}"):
+        with pytest.raises(ValueError):
+            parse_tool_call(broken)

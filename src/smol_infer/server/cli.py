@@ -4,6 +4,7 @@ import argparse
 import os
 
 import uvicorn
+from transformers import GenerationConfig
 
 from smol_infer.config.cache_config import CacheConfig
 from smol_infer.config.scheduler_config import SchedulerConfig
@@ -14,6 +15,18 @@ from smol_infer.model import load_model, load_tokenizer
 from smol_infer.server.app import create_app
 
 CACHE_BLOCK_SIZE = 16
+
+
+def load_stop_token_ids(model_id: str) -> list[int]:
+    """Return the end tokens that only a checkpoint's generation config lists.
+
+    Gemma 4 ends its turns with one of them.
+    """
+    try:
+        stop_ids = GenerationConfig.from_pretrained(model_id).eos_token_id
+    except OSError:  # The checkpoint has no such file.
+        return []
+    return [stop_ids] if isinstance(stop_ids, int) else stop_ids or []
 
 
 def main() -> None:
@@ -83,7 +96,13 @@ def main() -> None:
             max_seq_len=args.max_seq_len,
         ),
     )
-    app = create_app(engine, tokenizer, args.model, os.environ.get("SMOL_API_KEY"))
+    app = create_app(
+        engine,
+        tokenizer,
+        args.model,
+        os.environ.get("SMOL_API_KEY"),
+        load_stop_token_ids(args.model),
+    )
     # Do not let an open stream hold up Ctrl+C.
     uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=3)
 
