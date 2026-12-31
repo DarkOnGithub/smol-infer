@@ -5,7 +5,8 @@
 | Boundary | Responsibility |
 | --- | --- |
 | [Generation loop](../src/smol_infer/engine/generation/generation.py) | Submission, stop conditions, output publication, and terminal request lifetime. |
-| [Scheduler](../src/smol_infer/engine/generation/scheduler.py) | Admission order, committed cache blocks, eviction, prefix sharing, and round plans. |
+| [Scheduler](../src/smol_infer/engine/generation/scheduler.py) | Admission order, committed cache blocks, eviction, and round plans. |
+| [Prefix policy](../src/smol_infer/engine/generation/prefix.py) | Reusable prompt blocks, when to wait for a shared prefix, and where to save recurrent states. |
 | [Batch selector](../src/smol_infer/engine/generation/batch_selector.py) | Class fairness, decoder rotation, prefill order, token and batch limits, and prefill chunk sizes. Does not check cache capacity. |
 | [Request types](../src/smol_infer/engine/generation/request.py) | Request state and status, and the work items and batch plans passed to the runner. |
 | [Runner](../src/smol_infer/engine/generation/runner.py) | Ordered reservations, packed inputs and absolute positions, selective logits, execution timing, and device completion. |

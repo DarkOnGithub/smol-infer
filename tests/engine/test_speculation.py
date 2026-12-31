@@ -220,6 +220,30 @@ def test_accepted_stop_token_ends_the_output(prefix_caching):
         assert tokens(states) == tokens(generate(model, stop_ids=[stop]))
 
 
+@torch.inference_mode()
+def test_prefill_limit_does_not_block_oldest_decoder_under_pressure():
+    model = make_target(["full_attention"])
+    engine = GenerationEngine(
+        model,
+        make_manager(model, blocks=8, block_size=1),
+        SchedulerConfig(max_forward_tokens=3, max_round_tokens=4, max_prefill_tokens=1),
+        drafter=make_drafter("exact", model, num_tokens=2),
+    )
+    oldest = engine.submit("oldest", [4], 5)
+    younger = engine.submit("younger", [2, 7], 4)
+    engine.step()  # Both prompts fit in one prefill.
+    engine.step()  # The oldest accepts both drafts, leaving two free blocks.
+    assert len(oldest.output_token_ids) == 4
+    assert younger.cache.cached_seq_len == 2
+
+    # The younger decoder rotates in but cannot fit. The oldest must be
+    # allowed its full three-token decode after evicting the younger request.
+    engine.step()
+    assert oldest.status == RequestStatus.FINISHED
+    assert younger.stats.evictions == 1
+    engine.close()
+
+
 @pytest.mark.parametrize("kind", ["noisy", "mtp"])
 @torch.inference_mode()
 def test_cancelled_and_failed_forwards_leave_other_requests_intact(kind, monkeypatch):

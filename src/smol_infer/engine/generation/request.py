@@ -69,9 +69,6 @@ class RequestState:
     _sequence: int = 0
     _queue_bypasses: int = 0
     _evicted_seq_len: int = 0
-    # Lengths where another request could use this one's recurrent state.
-    _state_stops: set[int] = field(default_factory=set)
-
     def __post_init__(self) -> None:
         self.prefill_length = len(self.prompt_token_ids)
 
